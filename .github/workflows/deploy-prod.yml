@@ -132,14 +132,19 @@ jobs:
             # Store current image for rollback
             CURRENT_IMAGE=$(docker inspect --format='{{.Image}}' offrii-backend 2>/dev/null || echo "")
 
+            # Ensure database + redis are running before migrations
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d postgres redis
+            echo "Waiting for database to be ready..."
+            sleep 5
+
             # Run migrations before deploy (fails fast if schema change breaks)
             echo "Running database migrations..."
-            docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --no-deps --entrypoint migrate backend || {
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --entrypoint migrate backend || {
               echo "Migration failed — aborting deploy"
               exit 1
             }
 
-            # Deploy
+            # Deploy all services
             docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 
             # Health check — wait up to 60 seconds

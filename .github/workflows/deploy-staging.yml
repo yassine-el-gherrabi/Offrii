@@ -109,14 +109,19 @@ jobs:
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
             docker compose -p offrii-staging -f docker-compose.staging.yml pull staging-backend
 
+            # Start database + redis first (needed for migrations)
+            docker compose -p offrii-staging -f docker-compose.staging.yml --env-file .env.staging up -d staging-postgres staging-redis
+            echo "Waiting for database to be ready..."
+            sleep 5
+
             # Run migrations before deploy
             echo "Running database migrations..."
-            docker compose -p offrii-staging -f docker-compose.staging.yml --env-file .env.staging run --rm --no-deps --entrypoint migrate staging-backend || {
+            docker compose -p offrii-staging -f docker-compose.staging.yml --env-file .env.staging run --rm --entrypoint migrate staging-backend || {
               echo "Migration failed — aborting deploy"
               exit 1
             }
 
-            # Deploy staging
+            # Deploy all services
             docker compose -p offrii-staging -f docker-compose.staging.yml --env-file .env.staging up -d --no-build
 
             # Health check — wait up to 60s
