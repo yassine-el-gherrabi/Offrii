@@ -154,7 +154,7 @@ grafana.offrii.com {
 	}
 
 	# Basic auth — generate hash with: caddy hash-password
-	basicauth {
+	basic_auth {
 		admin {$GRAFANA_BASIC_AUTH_HASH}
 	}
 
