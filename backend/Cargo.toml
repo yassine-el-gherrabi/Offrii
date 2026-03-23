@@ -19,7 +19,7 @@ async-trait = "0.1"
 aws-config = { version = "1.5", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1.65"
 axum = "0.8"
-axum-extra = { version = "0.10", features = ["multipart"] }
+axum-extra = { version = "0.12", features = ["multipart"] }
 axum-prometheus = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
