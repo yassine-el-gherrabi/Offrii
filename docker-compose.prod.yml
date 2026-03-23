@@ -77,10 +77,14 @@ services:
     environment:
       CADDY_SITE_ADDRESS: "api.offrii.com"
       CORS_ORIGIN: "https://offrii.com"
+      GRAFANA_BASIC_AUTH_HASH: "${GRAFANA_BASIC_AUTH_HASH}"
     volumes:
       - ./infra/caddy/Caddyfile.prod:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      - offrii-net
+      - staging-net
     deploy:
       resources:
         limits:
@@ -218,3 +222,8 @@ volumes:
   prometheus_data:
   loki_data:
   grafana_data:
+
+networks:
+  staging-net:
+    name: offrii-staging_offrii-net
+    external: true
