@@ -174,7 +174,7 @@ struct AuthView: View {
             }
 
             // Error + CTA
-            VStack(spacing: OffriiTheme.spacingMD) {
+            VStack(spacing: OffriiTheme.spacingSM) {
                 if case .error(let message) = viewModel.state {
                     Text(message)
                         .font(OffriiTypography.caption)
@@ -188,6 +188,10 @@ struct AuthView: View {
                     isLoading: viewModel.isLoading
                 ) {
                     submit()
+                }
+
+                if mode == .register {
+                    termsLabel
                 }
             }
 
@@ -237,6 +241,25 @@ struct AuthView: View {
                 appeared = true
             }
         }
+    }
+
+    // MARK: - Terms Label
+
+    private var termsLabel: some View {
+        let lang = Locale.current.language.languageCode?.identifier ?? "fr"
+        let base = APIEndpoint.baseURL
+        let prefix = NSLocalizedString("auth.terms.prefix", comment: "")
+        let cgu = NSLocalizedString("auth.terms.cgu", comment: "")
+        let and = NSLocalizedString("auth.terms.and", comment: "")
+        let privacy = NSLocalizedString("auth.terms.privacy", comment: "")
+        let md = "\(prefix)[\(cgu)](\(base)/legal/terms?lang=\(lang))\(and)[\(privacy)](\(base)/legal/privacy?lang=\(lang))"
+
+        return Text(.init(md))
+            .font(.system(size: 11))
+            .foregroundColor(OffriiTheme.textMuted)
+            .multilineTextAlignment(.center)
+            .tint(OffriiTheme.primary)
+            .frame(maxWidth: .infinity)
     }
 
     // MARK: - Submit

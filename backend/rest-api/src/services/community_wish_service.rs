@@ -125,6 +125,12 @@ impl PgCommunityWishService {
                 .arg("community_wishes:ver")
                 .query_async(&mut conn)
                 .await;
+            // Ensure key expires after 48h to prevent unbounded growth
+            let _: Result<(), _> = redis::cmd("EXPIRE")
+                .arg("community_wishes:ver")
+                .arg(172_800) // 48 hours
+                .query_async(&mut conn)
+                .await;
         }
     }
 
@@ -325,9 +331,7 @@ impl PgCommunityWishService {
 
         let age = Utc::now() - created_at;
         if age.num_hours() < MIN_ACCOUNT_AGE_HOURS {
-            return Err(AppError::Forbidden(
-                "account must be at least 24 hours old".into(),
-            ));
+            return Err(AppError::Forbidden("action not available yet".into()));
         }
         Ok(())
     }
@@ -346,6 +350,7 @@ impl PgCommunityWishService {
         wish: &crate::models::community_wish::CommunityWish,
         caller_id: Option<Uuid>,
         owner_display_name: Option<String>,
+        has_reported: bool,
     ) -> WishResponse {
         let display_name = if wish.is_anonymous {
             None
@@ -359,9 +364,10 @@ impl PgCommunityWishService {
             title: wish.title.clone(),
             description: wish.description.clone(),
             category: wish.category.clone(),
-            status: wish.status.clone(),
+            status: wish.status,
             is_mine: caller_id == Some(wish.owner_id),
             is_matched_by_me: caller_id.is_some() && wish.matched_with == caller_id,
+            has_reported,
             image_url: wish.image_url.clone(),
             links: wish.links.clone(),
             fulfilled_at: wish.fulfilled_at,
@@ -442,6 +448,8 @@ impl traits::CommunityWishService for PgCommunityWishService {
             links,
         );
 
+        metrics::counter!("offrii_community_wishes_created_total").increment(1);
+
         Ok(MyWishResponse {
             id: wish.id,
             title: wish.title,
@@ -509,11 +517,22 @@ impl traits::CommunityWishService for PgCommunityWishService {
         let user_map: std::collections::HashMap<Uuid, Option<String>> =
             users.into_iter().map(|u| (u.id, u.display_name)).collect();
 
+        // Batch-fetch reported wish ids for the caller
+        let reported_ids = if let Some(uid) = caller_id {
+            let wish_ids: Vec<Uuid> = wishes.iter().map(|w| w.id).collect();
+            self.report_repo
+                .reported_wish_ids(&wish_ids, uid)
+                .await
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
+
         let wish_responses: Vec<WishResponse> = wishes
             .iter()
             .map(|w| {
                 let dn = user_map.get(&w.owner_id).cloned().flatten();
-                self.to_wish_response(w, caller_id, dn)
+                self.to_wish_response(w, caller_id, dn, reported_ids.contains(&w.id))
             })
             .collect();
 
@@ -546,12 +565,12 @@ impl traits::CommunityWishService for PgCommunityWishService {
             .ok_or_else(|| AppError::NotFound("wish not found".into()))?;
 
         // Only show publicly visible statuses (or if caller is owner/donor)
-        let status = WishStatus::parse(&wish.status);
+        let status = wish.status;
         let is_owner = caller_id == Some(wish.owner_id);
         let is_donor = caller_id.is_some() && wish.matched_with == caller_id;
 
         match status {
-            Some(WishStatus::Open | WishStatus::Matched) => {}
+            WishStatus::Open | WishStatus::Matched => {}
             _ if is_owner || is_donor => {}
             _ => return Err(AppError::NotFound("wish not found".into())),
         }
@@ -603,12 +622,26 @@ impl traits::CommunityWishService for PgCommunityWishService {
     }
 
     #[tracing::instrument(skip(self))]
-    async fn list_my_wishes(&self, user_id: Uuid) -> Result<Vec<MyWishResponse>, AppError> {
-        let wishes = self
-            .wish_repo
-            .list_by_owner(user_id)
-            .await
-            .map_err(AppError::Internal)?;
+    async fn list_my_wishes(
+        &self,
+        user_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<MyWishResponse>, i64), AppError> {
+        let (wishes, total) = tokio::try_join!(
+            async {
+                self.wish_repo
+                    .list_by_owner_paginated(user_id, limit, offset)
+                    .await
+                    .map_err(AppError::Internal)
+            },
+            async {
+                self.wish_repo
+                    .count_by_owner(user_id)
+                    .await
+                    .map_err(AppError::Internal)
+            },
+        )?;
 
         let mut responses = Vec::with_capacity(wishes.len());
         for wish in &wishes {
@@ -622,7 +655,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
                 title: wish.title.clone(),
                 description: wish.description.clone(),
                 category: wish.category.clone(),
-                status: wish.status.clone(),
+                status: wish.status,
                 is_anonymous: wish.is_anonymous,
                 matched_with_display_name: donor_dn,
                 report_count: wish.report_count,
@@ -636,16 +669,30 @@ impl traits::CommunityWishService for PgCommunityWishService {
                 closed_at: wish.closed_at,
             });
         }
-        Ok(responses)
+        Ok((responses, total))
     }
 
     #[tracing::instrument(skip(self))]
-    async fn list_my_offers(&self, user_id: Uuid) -> Result<Vec<WishResponse>, AppError> {
-        let wishes = self
-            .wish_repo
-            .list_by_donor(user_id)
-            .await
-            .map_err(AppError::Internal)?;
+    async fn list_my_offers(
+        &self,
+        user_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<WishResponse>, i64), AppError> {
+        let (wishes, total) = tokio::try_join!(
+            async {
+                self.wish_repo
+                    .list_by_donor_paginated(user_id, limit, offset)
+                    .await
+                    .map_err(AppError::Internal)
+            },
+            async {
+                self.wish_repo
+                    .count_by_donor(user_id)
+                    .await
+                    .map_err(AppError::Internal)
+            },
+        )?;
 
         let responses = wishes
             .into_iter()
@@ -665,6 +712,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
                     status: w.status,
                     is_mine: false,
                     is_matched_by_me: true,
+                    has_reported: false,
                     image_url: w.image_url,
                     links: w.links,
                     fulfilled_at: w.fulfilled_at,
@@ -673,7 +721,34 @@ impl traits::CommunityWishService for PgCommunityWishService {
             })
             .collect();
 
-        Ok(responses)
+        Ok((responses, total))
+    }
+
+    async fn list_recent_fulfilled(&self) -> Result<Vec<WishResponse>, AppError> {
+        let wishes = self
+            .wish_repo
+            .list_recent_fulfilled(8)
+            .await
+            .map_err(AppError::Internal)?;
+
+        Ok(wishes
+            .into_iter()
+            .map(|w| WishResponse {
+                id: w.id,
+                display_name: None,
+                title: w.title,
+                description: w.description,
+                category: w.category,
+                status: w.status,
+                is_mine: false,
+                is_matched_by_me: false,
+                has_reported: false,
+                image_url: w.image_url,
+                links: w.links,
+                fulfilled_at: w.fulfilled_at,
+                created_at: w.created_at,
+            })
+            .collect())
     }
 
     #[tracing::instrument(skip(self))]
@@ -698,8 +773,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             return Err(AppError::Forbidden("not the wish owner".into()));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if !matches!(
             status,
             WishStatus::Open | WishStatus::Review | WishStatus::Closed
@@ -762,7 +836,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             title: updated.title,
             description: updated.description,
             category: updated.category,
-            status: "pending".to_string(), // reflect the actual new status
+            status: WishStatus::Pending, // reflect the actual new status
             is_anonymous: updated.is_anonymous,
             matched_with_display_name: donor_dn,
             report_count: 0, // reports were reset
@@ -790,8 +864,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             return Err(AppError::Forbidden("not the wish owner".into()));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status.is_terminal() {
             return Err(AppError::BadRequest(
                 "wish is already in a terminal state".into(),
@@ -835,8 +908,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
         }
 
         // Cannot delete matched or fulfilled wishes
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status == WishStatus::Matched {
             return Err(AppError::BadRequest(
                 "cannot delete a matched wish — close it first".into(),
@@ -875,8 +947,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             return Err(AppError::Forbidden("not the wish owner".into()));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if !matches!(status, WishStatus::Review | WishStatus::Closed) {
             return Err(AppError::BadRequest(
                 "can only reopen wishes in review or closed status".into(),
@@ -894,7 +965,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             let elapsed = Utc::now() - last_reopen;
             if elapsed.num_hours() < REOPEN_COOLDOWN_HOURS {
                 return Err(AppError::BadRequest(
-                    "please wait 24 hours before reopening again".into(),
+                    "please wait before reopening again".into(),
                 ));
             }
         }
@@ -963,8 +1034,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             ));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status != WishStatus::Open {
             return Err(AppError::BadRequest("wish is not open for offers".into()));
         }
@@ -1008,8 +1078,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound("wish not found".into()))?;
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status != WishStatus::Matched {
             return Err(AppError::BadRequest("wish is not in matched status".into()));
         }
@@ -1058,8 +1127,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             return Err(AppError::Forbidden("not the wish owner".into()));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status != WishStatus::Matched {
             return Err(AppError::BadRequest("wish is not in matched status".into()));
         }
@@ -1108,8 +1176,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             return Err(AppError::Forbidden("not the wish owner".into()));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status != WishStatus::Matched {
             return Err(AppError::BadRequest("wish is not in matched status".into()));
         }
@@ -1158,8 +1225,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             return Err(AppError::BadRequest("cannot report your own wish".into()));
         }
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status != WishStatus::Open {
             return Err(AppError::BadRequest("can only report open wishes".into()));
         }
@@ -1310,8 +1376,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound("wish not found".into()))?;
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if !matches!(status, WishStatus::Flagged | WishStatus::Review) {
             return Err(AppError::BadRequest(
                 "can only approve flagged or review wishes".into(),
@@ -1346,8 +1411,7 @@ impl traits::CommunityWishService for PgCommunityWishService {
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound("wish not found".into()))?;
 
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if !matches!(status, WishStatus::Flagged | WishStatus::Review) {
             return Err(AppError::BadRequest(
                 "can only reject flagged or review wishes".into(),

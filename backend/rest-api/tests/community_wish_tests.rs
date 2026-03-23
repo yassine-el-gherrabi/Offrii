@@ -31,6 +31,20 @@ async fn setup_aged_user(app: &TestApp, email: &str) -> String {
     token
 }
 
+async fn setup_admin_user(app: &TestApp, email: &str) -> String {
+    app.register_user(email, TEST_PASSWORD).await;
+    make_admin(app, email).await;
+    age_account(app, email).await;
+    // Re-login to get a token with is_admin=true in JWT
+    let (_, resp) = app
+        .post_json(
+            "/auth/login",
+            &serde_json::json!({"identifier": email, "password": TEST_PASSWORD}),
+        )
+        .await;
+    resp["tokens"]["access_token"].as_str().unwrap().to_string()
+}
+
 async fn setup_aged_user_with_name(app: &TestApp, email: &str, name: &str) -> String {
     let (status, body) = app
         .register_user_with_name(email, TEST_PASSWORD, name)
@@ -800,7 +814,7 @@ async fn list_my_wishes_returns_all_statuses_200() {
 
     let (status, body) = app.get_with_auth("/community/wishes/mine", &token).await;
     assert_eq!(status, StatusCode::OK);
-    let wishes = body.as_array().unwrap();
+    let wishes = body["data"].as_array().unwrap();
     assert_eq!(wishes.len(), 1);
     assert_eq!(wishes[0]["status"].as_str(), Some("closed"));
 }
@@ -812,7 +826,7 @@ async fn list_my_wishes_empty_200() {
 
     let (status, body) = app.get_with_auth("/community/wishes/mine", &token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_array().unwrap().len(), 0);
+    assert_eq!(body["data"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -823,7 +837,7 @@ async fn list_my_wishes_shows_private_fields() {
 
     let (status, body) = app.get_with_auth("/community/wishes/mine", &token).await;
     assert_eq!(status, StatusCode::OK);
-    let wish = &body.as_array().unwrap()[0];
+    let wish = &body["data"].as_array().unwrap()[0];
     // Private fields should exist (even if 0/null)
     assert!(wish.get("report_count").is_some());
     assert!(wish.get("reopen_count").is_some());
@@ -1927,8 +1941,7 @@ async fn admin_list_pending_non_admin_403() {
 #[tokio::test]
 async fn admin_list_pending_returns_flagged_and_review_200() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     // Create wishes and set various statuses
     let owner_token = setup_aged_user(&app, "owner@test.com").await;
@@ -1961,8 +1974,7 @@ async fn admin_list_pending_returns_flagged_and_review_200() {
 #[tokio::test]
 async fn admin_list_pending_empty_200() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     let (status, body) = app
         .get_with_auth("/admin/wishes/pending", &admin_token)
@@ -1975,8 +1987,7 @@ async fn admin_list_pending_empty_200() {
 #[tokio::test]
 async fn admin_approve_wish_204() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     let owner_token = setup_aged_user(&app, "owner@test.com").await;
     let wish_id = create_open_wish(&app, &owner_token).await;
@@ -1998,8 +2009,7 @@ async fn admin_approve_wish_204() {
 #[tokio::test]
 async fn admin_approve_review_wish_204() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     let owner_token = setup_aged_user(&app, "owner@test.com").await;
     let wish_id = create_open_wish(&app, &owner_token).await;
@@ -2021,8 +2031,7 @@ async fn admin_approve_review_wish_204() {
 #[tokio::test]
 async fn admin_approve_open_wish_400() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     let owner_token = setup_aged_user(&app, "owner@test.com").await;
     let wish_id = create_open_wish(&app, &owner_token).await;
@@ -2037,8 +2046,7 @@ async fn admin_approve_open_wish_400() {
 #[tokio::test]
 async fn admin_reject_wish_204() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     let owner_token = setup_aged_user(&app, "owner@test.com").await;
     let wish_id = create_open_wish(&app, &owner_token).await;
@@ -2124,7 +2132,7 @@ async fn e2e_full_lifecycle_create_offer_confirm() {
         .get_with_auth("/community/wishes/mine", &owner_token)
         .await;
     assert_eq!(status, StatusCode::OK);
-    let wishes = body.as_array().unwrap();
+    let wishes = body["data"].as_array().unwrap();
     assert_eq!(wishes[0]["status"].as_str(), Some("fulfilled"));
     assert!(wishes[0]["fulfilled_at"].as_str().is_some());
 }
@@ -2247,7 +2255,7 @@ async fn e2e_create_close_create_new() {
 
     // list_my_wishes should show both
     let (_, body) = app.get_with_auth("/community/wishes/mine", &token).await;
-    assert_eq!(body.as_array().unwrap().len(), 2);
+    assert_eq!(body["data"].as_array().unwrap().len(), 2);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2535,7 +2543,7 @@ async fn list_my_wishes_includes_image_url_and_links() {
 
     let (status, resp) = app.get_with_auth("/community/wishes/mine", &token).await;
     assert_eq!(status, StatusCode::OK);
-    let wishes = resp.as_array().unwrap();
+    let wishes = resp["data"].as_array().unwrap();
     assert_eq!(wishes.len(), 1);
     assert_eq!(
         wishes[0]["image_url"].as_str(),
@@ -2548,8 +2556,7 @@ async fn list_my_wishes_includes_image_url_and_links() {
 #[tokio::test]
 async fn admin_list_pending_includes_image_url_and_links() {
     let app = TestApp::new().await;
-    let token = setup_aged_user(&app, "owner@test.com").await;
-    make_admin(&app, "owner@test.com").await;
+    let token = setup_admin_user(&app, "owner@test.com").await;
 
     let body = json!({
         "title": "Need winter coat",
@@ -2619,8 +2626,7 @@ async fn close_wish_from_flagged_204() {
 #[tokio::test]
 async fn admin_approve_not_found_404() {
     let app = TestApp::new().await;
-    let token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let token = setup_admin_user(&app, "admin@test.com").await;
 
     let fake_id = Uuid::new_v4();
     let (status, resp) = app
@@ -2633,8 +2639,7 @@ async fn admin_approve_not_found_404() {
 #[tokio::test]
 async fn admin_reject_not_found_404() {
     let app = TestApp::new().await;
-    let token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let token = setup_admin_user(&app, "admin@test.com").await;
 
     let fake_id = Uuid::new_v4();
     let (status, resp) = app
@@ -2647,8 +2652,7 @@ async fn admin_reject_not_found_404() {
 #[tokio::test]
 async fn admin_reject_review_wish_204() {
     let app = TestApp::new().await;
-    let admin_token = setup_aged_user(&app, "admin@test.com").await;
-    make_admin(&app, "admin@test.com").await;
+    let admin_token = setup_admin_user(&app, "admin@test.com").await;
 
     let owner_token = setup_aged_user(&app, "owner@test.com").await;
     let wish_id = create_open_wish(&app, &owner_token).await;
@@ -2780,20 +2784,39 @@ async fn wish_reject_creates_notification_for_donor() {
     let donor = setup_aged_user(&app, "nr_don@test.com").await;
 
     let wish_id = create_open_wish(&app, &owner).await;
-    app.post_with_auth(&format!("/community/wishes/{wish_id}/offer"), &donor)
+    let (offer_status, _) = app
+        .post_with_auth(&format!("/community/wishes/{wish_id}/offer"), &donor)
         .await;
-
-    app.post_with_auth(&format!("/community/wishes/{wish_id}/reject"), &owner)
-        .await;
-
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
-    let (_, body) = app.get_with_auth("/me/notifications", &donor).await;
-    let notifs = body["data"].as_array().unwrap();
     assert!(
-        notifs
+        offer_status.is_success(),
+        "offer should succeed: {offer_status}"
+    );
+
+    let (reject_status, _) = app
+        .post_with_auth(&format!("/community/wishes/{wish_id}/reject"), &owner)
+        .await;
+    assert!(
+        reject_status.is_success(),
+        "reject should succeed: {reject_status}"
+    );
+
+    // Notification is created via tokio::spawn (fire-and-forget) — poll until it arrives
+    let mut found = false;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (_, body) = app.get_with_auth("/me/notifications", &donor).await;
+        let empty = vec![];
+        let notifs = body["data"].as_array().unwrap_or(&empty);
+        if notifs
             .iter()
-            .any(|n| n["type"].as_str().unwrap() == "wish_offer_rejected"),
+            .any(|n| n["type"].as_str() == Some("wish_offer_rejected"))
+        {
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
         "donor should have a wish_offer_rejected notification"
     );
 }
@@ -2982,7 +3005,7 @@ async fn delete_donor_account_resets_matched_wish_to_open() {
     assert_eq!(row.0, "matched");
 
     // Delete donor account
-    let (status, _) = app.delete_with_auth("/users/me", &donor).await;
+    let (status, _) = app.delete_with_auth("/users/profile", &donor).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     // Wish should be back to open
@@ -3028,7 +3051,7 @@ async fn delete_donor_does_not_affect_fulfilled_wishes() {
     assert_eq!(row.0, "fulfilled");
 
     // Delete donor
-    app.delete_with_auth("/users/me", &donor).await;
+    app.delete_with_auth("/users/profile", &donor).await;
 
     // Wish should stay fulfilled (trigger only affects matched status)
     let row: (String,) = sqlx::query_as("SELECT status FROM community_wishes WHERE id = $1")
@@ -4215,7 +4238,7 @@ async fn user_profile_includes_email_verified() {
     let app = TestApp::new().await;
     let token = setup_aged_user(&app, "profile@test.com").await;
 
-    let (status, body) = app.get_with_auth("/users/me", &token).await;
+    let (status, body) = app.get_with_auth("/users/profile", &token).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["email_verified"].as_bool(),
@@ -4339,7 +4362,7 @@ async fn user_profile_unverified_shows_false() {
     assert_eq!(status, StatusCode::CREATED);
     let token = resp["tokens"]["access_token"].as_str().unwrap();
 
-    let (status, body) = app.get_with_auth("/users/me", token).await;
+    let (status, body) = app.get_with_auth("/users/profile", token).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["email_verified"].as_bool(),

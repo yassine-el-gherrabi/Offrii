@@ -11,6 +11,7 @@ pub struct AuthUser {
     pub user_id: Uuid,
     pub jti: String,
     pub exp: usize,
+    pub is_admin: bool,
 }
 
 /// Parse a Bearer token from the Authorization header value (case-insensitive scheme).
@@ -76,6 +77,7 @@ impl AuthUser {
             user_id,
             jti: claims.jti,
             exp: claims.exp,
+            is_admin: claims.is_admin,
         })
     }
 }
@@ -93,7 +95,35 @@ impl FromRequestParts<AppState> for AuthUser {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| AppError::Unauthorized("missing authorization header".into()))?;
 
-        Self::from_header(header, state).await
+        let auth_user = Self::from_header(header, state).await?;
+
+        // Throttled last_active_at update (every 15 minutes via Redis)
+        let redis = state.redis.clone();
+        let db = state.db.clone();
+        let uid = auth_user.user_id;
+        tokio::spawn(async move {
+            let active_key = format!("active:{uid}");
+            if let Ok(mut conn) = redis.get_multiplexed_async_connection().await {
+                let already_set: bool = redis::cmd("SET")
+                    .arg(&active_key)
+                    .arg("1")
+                    .arg("EX")
+                    .arg(900) // 15 minutes
+                    .arg("NX")
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap_or(false);
+
+                if already_set {
+                    let _ = sqlx::query("UPDATE users SET last_active_at = NOW() WHERE id = $1")
+                        .bind(uid)
+                        .execute(&db)
+                        .await;
+                }
+            }
+        });
+
+        Ok(auth_user)
     }
 }
 
@@ -139,18 +169,12 @@ impl FromRequestParts<AppState> for AdminUser {
     ) -> Result<Self, Self::Rejection> {
         let auth_user = AuthUser::from_request_parts(parts, state).await?;
 
-        // Check admin status via a quick DB query
-        let is_admin: Option<(bool,)> = sqlx::query_as("SELECT is_admin FROM users WHERE id = $1")
-            .bind(auth_user.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-
-        match is_admin {
-            Some((true,)) => Ok(AdminUser {
+        if auth_user.is_admin {
+            Ok(AdminUser {
                 user_id: auth_user.user_id,
-            }),
-            _ => Err(AppError::Forbidden("admin access required".into())),
+            })
+        } else {
+            Err(AppError::Forbidden("admin access required".into()))
         }
     }
 }

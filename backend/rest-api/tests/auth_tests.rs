@@ -146,7 +146,8 @@ async fn register_with_username_and_display_name() {
         "email": TEST_EMAIL,
         "password": TEST_PASSWORD,
         "display_name": "Alice",
-        "username": "custom_user"
+        "username": "custom_user",
+        "terms_accepted": true
     });
     let (status, resp) = app.post_json("/auth/register", &body).await;
 
@@ -784,7 +785,7 @@ async fn logout_blacklists_token_across_endpoints() {
     let (status, _) = app.get_with_auth("/items", access).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, _) = app.get_with_auth("/users/me", access).await;
+    let (status, _) = app.get_with_auth("/users/profile", access).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
@@ -926,7 +927,7 @@ async fn version_bump_does_not_affect_other_users() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn change_password_success_204() {
+async fn change_password_returns_new_tokens() {
     let app = TestApp::new().await;
     let reg = app.setup_user(TEST_EMAIL, TEST_PASSWORD).await;
     let access = reg["tokens"]["access_token"].as_str().unwrap();
@@ -935,15 +936,23 @@ async fn change_password_success_204() {
         "current_password": TEST_PASSWORD,
         "new_password": NEW_PASSWORD,
     });
-    let (status, _) = app
+    let (status, resp) = app
         .post_json_with_auth("/auth/change-password", &body, access)
         .await;
 
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        resp["tokens"]["access_token"].is_string(),
+        "should return new access token"
+    );
+    assert!(
+        resp["tokens"]["refresh_token"].is_string(),
+        "should return new refresh token"
+    );
 }
 
 #[tokio::test]
-async fn change_password_wrong_current_401() {
+async fn change_password_wrong_current_400() {
     let app = TestApp::new().await;
     let reg = app.setup_user(TEST_EMAIL, TEST_PASSWORD).await;
     let access = reg["tokens"]["access_token"].as_str().unwrap();
@@ -956,8 +965,9 @@ async fn change_password_wrong_current_401() {
         .post_json_with_auth("/auth/change-password", &body, access)
         .await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_error(&resp, "UNAUTHORIZED");
+    // 400 not 401: user IS authenticated (valid JWT), the current_password field is just wrong
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_error(&resp, "BAD_REQUEST");
 }
 
 #[tokio::test]
@@ -1010,24 +1020,30 @@ async fn change_password_too_long_new_password_400() {
 }
 
 #[tokio::test]
-async fn change_password_invalidates_tokens_and_allows_new_login() {
+async fn change_password_invalidates_old_tokens_and_allows_new_login() {
     let app = TestApp::new().await;
     let reg = app.setup_user(TEST_EMAIL, TEST_PASSWORD).await;
-    let access = reg["tokens"]["access_token"].as_str().unwrap();
-    let refresh = reg["tokens"]["refresh_token"].as_str().unwrap().to_string();
+    let old_access = reg["tokens"]["access_token"].as_str().unwrap();
+    let old_refresh = reg["tokens"]["refresh_token"].as_str().unwrap().to_string();
 
-    // Change password
+    // Change password — returns new tokens
     let body = serde_json::json!({
         "current_password": TEST_PASSWORD,
         "new_password": NEW_PASSWORD,
     });
-    let (status, _) = app
-        .post_json_with_auth("/auth/change-password", &body, access)
+    let (status, resp) = app
+        .post_json_with_auth("/auth/change-password", &body, old_access)
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
+    let new_access = resp["tokens"]["access_token"].as_str().unwrap();
+    assert!(resp["tokens"]["refresh_token"].is_string());
+
+    // New token works
+    let (status, _) = app.get_with_auth("/users/profile", new_access).await;
+    assert_eq!(status, StatusCode::OK);
 
     // Old refresh token should be revoked
-    let body = serde_json::json!({ "refresh_token": refresh });
+    let body = serde_json::json!({ "refresh_token": old_refresh });
     let (status, _) = app.post_json("/auth/refresh", &body).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -1348,6 +1364,7 @@ async fn register_sends_welcome_email() {
     let body = serde_json::json!({
         "email": TEST_EMAIL,
         "password": TEST_PASSWORD,
+        "terms_accepted": true,
     });
     let (status, _) = app.post_json("/auth/register", &body).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1368,6 +1385,7 @@ async fn register_sends_welcome_email_with_display_name() {
         "email": TEST_EMAIL,
         "password": TEST_PASSWORD,
         "display_name": "Marie",
+        "terms_accepted": true,
     });
     let (status, _) = app.post_json("/auth/register", &body).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1763,22 +1781,22 @@ async fn register_sends_verification_email_with_token() {
 }
 
 #[tokio::test]
-async fn change_password_invalidates_tokens() {
+async fn change_password_invalidates_old_access_token() {
     let app = TestApp::new().await;
-    let token = app.setup_user_token(TEST_EMAIL, TEST_PASSWORD).await;
+    let old_token = app.setup_user_token(TEST_EMAIL, TEST_PASSWORD).await;
 
-    // Change password
+    // Change password — returns new tokens, old ones invalidated
     let body = serde_json::json!({
         "current_password": TEST_PASSWORD,
         "new_password": NEW_PASSWORD,
     });
     let (status, _) = app
-        .post_json_with_auth("/auth/change-password", &body, &token)
+        .post_json_with_auth("/auth/change-password", &body, &old_token)
         .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::OK);
 
     // Old token should be invalidated
-    let (status, _) = app.get_with_auth("/users/me", &token).await;
+    let (status, _) = app.get_with_auth("/users/profile", &old_token).await;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
@@ -1814,7 +1832,7 @@ async fn reset_password_invalidates_tokens() {
 
     // We can't reverse the hash, but we can verify the flow works
     // by checking the old token is still valid before reset
-    let (status, _) = app.get_with_auth("/users/me", &token).await;
+    let (status, _) = app.get_with_auth("/users/profile", &token).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -1870,9 +1888,10 @@ async fn change_password_wrong_current_rejects() {
     let (status, _) = app
         .post_json_with_auth("/auth/change-password", &body, &token)
         .await;
+    // 400 not 401: user IS authenticated, the current_password field value is incorrect
     assert_eq!(
         status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::BAD_REQUEST,
         "wrong current password must fail"
     );
 }
@@ -1890,10 +1909,10 @@ async fn change_password_same_as_current_works() {
     let (status, _) = app
         .post_json_with_auth("/auth/change-password", &body, &token)
         .await;
-    // This may succeed or fail depending on password policy
+    // This may succeed (200 with new tokens) or fail depending on password policy
     assert!(
-        status == StatusCode::NO_CONTENT || status == StatusCode::BAD_REQUEST,
-        "should either succeed or fail gracefully"
+        status == StatusCode::OK || status == StatusCode::BAD_REQUEST,
+        "should either succeed with new tokens or fail gracefully, got {status}"
     );
 }
 

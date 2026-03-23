@@ -1,27 +1,33 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::http::{Method, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use axum_prometheus::PrometheusMetricLayerBuilder;
 use tokio::net::TcpListener;
-use tokio_cron_scheduler::{Job, JobScheduler};
 use tower_http::cors::CorsLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+#[cfg(debug_assertions)]
 use utoipa::OpenApi;
+#[cfg(debug_assertions)]
 use utoipa_swagger_ui::SwaggerUi;
 
 use rest_api::AppState;
 use rest_api::config::app::Config;
 use rest_api::config::database::{create_pg_pool, create_redis_client};
 use rest_api::handlers::health::{health_check, health_live};
+use rest_api::handlers::legal::{legal_mentions, legal_privacy, legal_terms};
 use rest_api::handlers::{
     admin, auth, categories, circles, community_wishes, friends, items, notifications, push_tokens,
     share_links, shared, upload, users, wish_messages,
 };
+use rest_api::jobs::scheduler::start_scheduler;
 use rest_api::repositories::category_repo::PgCategoryRepo;
 use rest_api::repositories::circle_event_repo::PgCircleEventRepo;
 use rest_api::repositories::circle_invite_repo::PgCircleInviteRepo;
@@ -50,7 +56,6 @@ use rest_api::services::item_service::PgItemService;
 use rest_api::services::moderation_service::{NoopModerationService, OpenAIModerationService};
 use rest_api::services::oauth_verifier::OAuthVerifier;
 use rest_api::services::push_token_service::PgPushTokenService;
-use rest_api::services::reminder_service::PgReminderService;
 use rest_api::services::share_link_service::PgShareLinkService;
 use rest_api::services::upload_service::{NoopUploadService, R2UploadService};
 use rest_api::services::user_service::PgUserService;
@@ -60,8 +65,8 @@ use rest_api::traits::{
     CircleMemberRepo, CircleRepo, CircleService, CommunityWishRepo, CommunityWishService,
     EmailService, FriendRepo, FriendService, HealthCheck, ItemRepo, ItemService, ModerationService,
     NotificationRepo, NotificationService, PushTokenRepo, PushTokenService, RefreshTokenRepo,
-    ReminderService, ShareLinkRepo, ShareLinkService, UploadService, UserRepo, UserService,
-    WishMessageRepo, WishMessageService, WishReportRepo,
+    ShareLinkRepo, ShareLinkService, UploadService, UserRepo, UserService, WishMessageRepo,
+    WishMessageService, WishReportRepo,
 };
 use rest_api::utils::jwt::JwtKeys;
 
@@ -100,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         config.email_from.clone(),
         config.app_base_url.clone(),
     ));
+    let email_service_for_cron = email_service.clone();
 
     let oauth_verifier = Arc::new(OAuthVerifier::new(
         config.google_client_id.clone(),
@@ -130,11 +136,7 @@ async fn main() -> anyhow::Result<()> {
 
     // New services
     let push_token_repo: Arc<dyn PushTokenRepo> = Arc::new(PgPushTokenRepo::new(db.clone()));
-    let user_svc: Arc<dyn UserService> = Arc::new(PgUserService::new(
-        user_repo.clone(),
-        item_repo.clone(),
-        category_repo.clone(),
-    ));
+    // user_svc is created later, after circle_svc / friend_svc / community_wish_svc / wish_message_svc
     let push_token_svc: Arc<dyn PushTokenService> =
         Arc::new(PgPushTokenService::new(push_token_repo.clone()));
 
@@ -184,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
         circle_member_repo,
         circle_invite_repo,
         circle_item_repo,
-        circle_event_repo,
+        circle_event_repo.clone(),
         item_repo.clone(),
         user_repo.clone(),
         push_token_repo.clone(),
@@ -239,15 +241,6 @@ async fn main() -> anyhow::Result<()> {
         notification_repo.clone(),
     ));
 
-    // Reminder service (not in AppState — used only by the CRON job)
-    let reminder_svc: Arc<dyn ReminderService> = Arc::new(PgReminderService::new(
-        user_repo,
-        item_repo,
-        push_token_repo,
-        redis.clone(),
-        notification_svc,
-    ));
-
     // Upload service — use R2 if credentials are configured, otherwise noop
     let upload_svc: Arc<dyn UploadService> = {
         let r2_account_id = std::env::var("R2_ACCOUNT_ID").ok();
@@ -278,6 +271,16 @@ async fn main() -> anyhow::Result<()> {
 
     // notification_repo already created above
 
+    let user_svc: Arc<dyn UserService> = Arc::new(PgUserService::new(
+        user_repo.clone(),
+        item_repo.clone(),
+        category_repo.clone(),
+        circle_svc.clone(),
+        friend_svc.clone(),
+        community_wish_svc.clone(),
+        wish_message_svc.clone(),
+    ));
+
     let state = AppState {
         auth,
         jwt,
@@ -296,38 +299,63 @@ async fn main() -> anyhow::Result<()> {
         uploads: upload_svc,
         notifications: notification_repo,
         share_rules: share_rule_repo,
+        circle_events: circle_event_repo.clone(),
         app_base_url: config.app_base_url,
     };
 
-    let app = Router::new()
-        .route("/health", get(health_check))
-        .route("/health/live", get(health_live))
-        .route("/health/ready", get(health_check))
+    // Prometheus metrics — layer tracks request count, duration, and pending
+    // requests by method, path, and status code.  The /metrics endpoint itself
+    // and health-check paths are excluded from tracking.
+    let (prometheus_layer, metric_handle) = PrometheusMetricLayerBuilder::new()
+        .with_ignore_patterns(&["/metrics", "/health", "/health/live", "/health/ready"])
+        .with_default_metrics()
+        .build_pair();
+
+    // Versioned API routes under /v1
+    let v1_routes = Router::new()
         .nest("/auth", auth::router())
         .nest("/items", items::router())
         .nest("/categories", categories::router())
-        .nest("/users", users::router())
+        .nest("/me", users::router())
         .nest("/push-tokens", push_tokens::router())
         .nest("/me/notifications", notifications::router())
         .nest("/share-links", share_links::router())
         .nest("/shared", shared::router())
         .nest("/circles", circles::router())
-        .route("/join/{token}", get(circles::join_page))
-        .route("/favicon.png", get(serve_favicon))
-        .route("/favicon.ico", get(serve_favicon))
-        .route("/legal/privacy", get(legal_privacy))
-        .route("/legal/terms", get(legal_terms))
         .nest("/me", friends::router())
         .nest("/users", friends::search_router())
         .nest("/community/wishes", community_wishes::router())
         .merge(wish_messages::router())
         .nest("/upload", upload::router())
-        .nest("/admin", admin::router())
+        .nest("/admin", admin::router());
+
+    // Main application router with CORS and auth middleware.
+    let app = Router::new()
+        .route("/health", get(health_check))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_check))
+        .route("/join/{token}", get(circles::join_page))
+        .nest("/shared", shared::router())
+        .route("/favicon.png", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon))
+        .route("/legal/privacy", get(legal_privacy))
+        .route("/legal/terms", get(legal_terms))
+        .route("/legal/mentions", get(legal_mentions))
+        .nest("/v1", v1_routes)
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)) // 10 MB
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
         .layer(TraceLayer::new_for_http())
         .layer(
             CorsLayer::new()
-                .allow_origin(tower_http::cors::Any)
+                .allow_origin([
+                    "https://offrii.com".parse().unwrap(),
+                    "https://api.offrii.com".parse().unwrap(),
+                    "https://cdn.offrii.com".parse().unwrap(),
+                    "https://staging.offrii.com".parse().unwrap(),
+                ])
                 .allow_methods([
                     Method::GET,
                     Method::POST,
@@ -339,33 +367,56 @@ async fn main() -> anyhow::Result<()> {
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT]),
         )
         .layer(axum::middleware::from_fn(security_headers))
-        .with_state(state)
-        .merge(SwaggerUi::new("/docs").url(
-            "/api-doc/openapi.json",
-            rest_api::openapi::ApiDoc::openapi(),
-        ));
+        .with_state(state);
 
-    // CRON scheduler: run reminder job every hour at minute 0
-    let sched = JobScheduler::new().await?;
-    let reminder_redis = redis;
-    sched
-        .add(Job::new_async("0 0 * * * *", move |_, _| {
-            let svc = reminder_svc.clone();
-            let r = reminder_redis.clone();
-            Box::pin(async move {
-                rest_api::jobs::reminder_job::run(svc, r).await;
-            })
-        })?)
-        .await?;
-    sched.start().await?;
+    #[cfg(debug_assertions)]
+    let app = app.merge(SwaggerUi::new("/docs").url(
+        "/api-doc/openapi.json",
+        rest_api::openapi::ApiDoc::openapi(),
+    ));
+
+    let app = app
+        // /metrics is merged after CORS so it is NOT behind the CORS layer.
+        .route("/metrics", get(|| async move { metric_handle.render() }))
+        // Prometheus middleware wraps the entire router (outermost layer).
+        .layer(prometheus_layer);
+
+    // Start cron scheduler
+    start_scheduler(db, email_service_for_cron).await?;
 
     let addr = format!("0.0.0.0:{}", config.api_port);
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!(addr = %addr, "listening");
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received Ctrl+C, shutting down gracefully"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down gracefully"),
+    }
 }
 
 async fn security_headers(
@@ -393,125 +444,4 @@ async fn serve_favicon() -> impl IntoResponse {
         ],
         FAVICON_PNG,
     )
-}
-
-async fn legal_privacy() -> axum::response::Html<String> {
-    axum::response::Html(
-        r#"<!DOCTYPE html>
-<html lang="fr">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Politique de confidentialité — Offrii</title>
-<style>
-body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.7; }}
-h1 {{ color: #FF6B6B; font-size: 24px; }}
-h2 {{ color: #333; font-size: 18px; margin-top: 32px; }}
-p {{ margin: 12px 0; }}
-.date {{ color: #999; font-size: 14px; }}
-</style>
-</head>
-<body>
-<h1>Politique de confidentialité</h1>
-<p class="date">Dernière mise à jour : 20 mars 2026</p>
-
-<h2>1. Données collectées</h2>
-<p>Offrii collecte les données suivantes lors de votre utilisation de l'application :</p>
-<ul>
-<li><strong>Compte</strong> : adresse email, nom d'affichage, photo de profil (optionnelle)</li>
-<li><strong>Listes de souhaits</strong> : vos envies, catégories, priorités, liens et images associés</li>
-<li><strong>Cercles</strong> : les groupes que vous créez ou rejoignez, et les membres associés</li>
-<li><strong>Entraide</strong> : les besoins communautaires que vous publiez ou auxquels vous contribuez</li>
-<li><strong>Messages</strong> : les messages échangés dans le cadre de l'entraide</li>
-</ul>
-
-<h2>2. Utilisation des données</h2>
-<p>Vos données sont utilisées exclusivement pour :</p>
-<ul>
-<li>Le fonctionnement de l'application (authentification, partage, notifications)</li>
-<li>L'envoi d'emails transactionnels (vérification, réinitialisation de mot de passe)</li>
-<li>La modération du contenu communautaire (via analyse automatisée)</li>
-</ul>
-
-<h2>3. Partage des données</h2>
-<p>Vos données ne sont jamais vendues. Elles sont partagées uniquement avec :</p>
-<ul>
-<li><strong>Les membres de vos cercles</strong> : vos envies partagées et votre profil public</li>
-<li><strong>Les utilisateurs de l'entraide</strong> : vos besoins publiés et messages associés</li>
-<li><strong>Nos sous-traitants techniques</strong> : hébergement (Hetzner, Allemagne), stockage (Cloudflare R2), emails (Resend)</li>
-</ul>
-
-<h2>4. Stockage et sécurité</h2>
-<p>Vos données sont stockées sur des serveurs sécurisés en Europe (Hetzner, Allemagne). Les communications sont chiffrées en transit (TLS). Les mots de passe sont hachés avec Argon2.</p>
-
-<h2>5. Vos droits</h2>
-<p>Conformément au RGPD, vous pouvez :</p>
-<ul>
-<li>Accéder à vos données depuis votre profil dans l'application</li>
-<li>Modifier ou supprimer vos données à tout moment</li>
-<li>Supprimer votre compte (suppression définitive de toutes vos données)</li>
-<li>Nous contacter : <a href="mailto:contact@offrii.com">contact@offrii.com</a></li>
-</ul>
-
-<h2>6. Connexion via Google / Apple</h2>
-<p>Si vous utilisez la connexion Google ou Apple, nous recevons uniquement votre adresse email, votre nom et votre photo de profil. Nous n'accédons à aucune autre donnée de votre compte Google ou Apple.</p>
-
-<p style="margin-top:40px;color:#999;font-size:13px;">Offrii — Offre, partage, fais plaisir.<br>Contact : <a href="mailto:contact@offrii.com" style="color:#FF6B6B;">contact@offrii.com</a></p>
-</body>
-</html>"#.to_string())
-}
-
-async fn legal_terms() -> axum::response::Html<String> {
-    axum::response::Html(
-        r#"<!DOCTYPE html>
-<html lang="fr">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Conditions d'utilisation — Offrii</title>
-<style>
-body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.7; }}
-h1 {{ color: #FF6B6B; font-size: 24px; }}
-h2 {{ color: #333; font-size: 18px; margin-top: 32px; }}
-p {{ margin: 12px 0; }}
-.date {{ color: #999; font-size: 14px; }}
-</style>
-</head>
-<body>
-<h1>Conditions d'utilisation</h1>
-<p class="date">Dernière mise à jour : 20 mars 2026</p>
-
-<h2>1. Objet</h2>
-<p>Offrii est une application de listes de souhaits et d'entraide communautaire. Ces conditions régissent votre utilisation du service.</p>
-
-<h2>2. Inscription</h2>
-<p>Vous devez fournir une adresse email valide. Vous êtes responsable de la confidentialité de vos identifiants. Un seul compte par personne.</p>
-
-<h2>3. Utilisation acceptable</h2>
-<p>Vous vous engagez à :</p>
-<ul>
-<li>Ne pas publier de contenu illicite, offensant ou trompeur</li>
-<li>Ne pas usurper l'identité d'autrui</li>
-<li>Ne pas utiliser l'application à des fins commerciales non autorisées</li>
-<li>Respecter les autres utilisateurs dans les échanges communautaires</li>
-</ul>
-
-<h2>4. Contenu utilisateur</h2>
-<p>Vous conservez la propriété de votre contenu. En le publiant, vous accordez à Offrii une licence limitée pour l'afficher dans le cadre du service. Le contenu signalé peut être modéré ou supprimé.</p>
-
-<h2>5. Entraide communautaire</h2>
-<p>L'entraide est un service de mise en relation. Offrii n'est pas responsable des engagements pris entre utilisateurs. Les besoins publiés doivent être légitimes et respectueux.</p>
-
-<h2>6. Suppression de compte</h2>
-<p>Vous pouvez supprimer votre compte à tout moment depuis l'application. La suppression est définitive et entraîne la suppression de toutes vos données.</p>
-
-<h2>7. Limitation de responsabilité</h2>
-<p>Offrii est fourni "tel quel". Nous ne garantissons pas la disponibilité permanente du service. Nous ne sommes pas responsables des échanges entre utilisateurs.</p>
-
-<h2>8. Modification</h2>
-<p>Ces conditions peuvent être modifiées. Les utilisateurs seront informés des changements significatifs.</p>
-
-<p style="margin-top:40px;color:#999;font-size:13px;">Offrii — Offre, partage, fais plaisir.<br>Contact : <a href="mailto:contact@offrii.com" style="color:#FF6B6B;">contact@offrii.com</a></p>
-</body>
-</html>"#.to_string())
 }

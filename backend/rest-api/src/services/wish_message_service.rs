@@ -46,6 +46,7 @@ impl PgWishMessageService {
         body: String,
         wish_id: Uuid,
         actor_id: Uuid,
+        sender_name: String,
     ) {
         let push_token_repo = self.push_token_repo.clone();
         let notification_svc = self.notification_svc.clone();
@@ -75,14 +76,26 @@ impl PgWishMessageService {
                 }
             };
 
+            // Build custom data for iOS deep link on tap
+            let mut custom_data = std::collections::HashMap::new();
+            custom_data.insert("type".to_string(), "wish_message".to_string());
+            custom_data.insert("wish_id".to_string(), wish_id.to_string());
+
+            // APNs loc-key for client-side localization
+            let loc_key = Some("push.wish_message.body".to_string());
+            let title_loc_key = Some("push.wish_message.title".to_string());
+            let loc_args = vec![sender_name];
+
             let requests: Vec<NotificationRequest> = tokens
                 .into_iter()
                 .map(|pt| NotificationRequest {
                     device_token: pt.token,
                     title: title.clone(),
                     body: body.clone(),
-                    custom_data: std::collections::HashMap::new(),
-                    ..Default::default()
+                    custom_data: custom_data.clone(),
+                    loc_key: loc_key.clone(),
+                    loc_args: loc_args.clone(),
+                    title_loc_key: title_loc_key.clone(),
                 })
                 .collect();
 
@@ -110,8 +123,7 @@ impl traits::WishMessageService for PgWishMessageService {
             .ok_or_else(|| AppError::NotFound("wish not found".into()))?;
 
         // Only allow sending messages when matched
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if status != WishStatus::Matched {
             return Err(AppError::BadRequest(
                 "can only send messages when wish is matched".into(),
@@ -141,21 +153,31 @@ impl traits::WishMessageService for PgWishMessageService {
             .and_then(|u| u.display_name)
             .unwrap_or_else(|| "Quelqu'un".to_string());
 
-        // Notify the other participant
+        // Notify the other participant (fire-and-forget)
         let other_id = if is_owner {
             wish.matched_with
         } else {
             Some(wish.owner_id)
         };
         if let Some(recipient_id) = other_id {
-            self.notify_user(
-                recipient_id,
-                "Nouveau message".to_string(),
-                "Nouveau message sur votre demande d'entraide".to_string(),
-                wish_id,
-                sender_id,
-            );
+            // Guard: never notify yourself
+            if recipient_id != sender_id {
+                // Truncate message preview for notification body
+                let preview: String = body.chars().take(80).collect();
+                let notif_body = format!("{sender_name}: {preview}");
+
+                self.notify_user(
+                    recipient_id,
+                    "Nouveau message".to_string(),
+                    notif_body,
+                    wish_id,
+                    sender_id,
+                    sender_name.clone(),
+                );
+            }
         }
+
+        metrics::counter!("offrii_wish_messages_sent_total").increment(1);
 
         Ok(MessageResponse {
             id: msg.id,
@@ -183,8 +205,7 @@ impl traits::WishMessageService for PgWishMessageService {
             .ok_or_else(|| AppError::NotFound("wish not found".into()))?;
 
         // Allow reading messages if matched, fulfilled, or closed (for history)
-        let status = WishStatus::parse(&wish.status)
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("invalid wish status")))?;
+        let status = wish.status;
         if !matches!(
             status,
             WishStatus::Matched | WishStatus::Fulfilled | WishStatus::Closed
@@ -202,11 +223,26 @@ impl traits::WishMessageService for PgWishMessageService {
             ));
         }
 
-        let messages = self
+        // Only show messages between current participants (owner + current donor).
+        // Prevents a new donor from seeing messages from a previous donor.
+        let all_messages = self
             .message_repo
             .list_by_wish(wish_id, limit, offset)
             .await
             .map_err(AppError::Internal)?;
+
+        let mut participants = std::collections::HashSet::new();
+        participants.insert(wish.owner_id);
+        if let Some(donor_id) = wish.matched_with {
+            participants.insert(donor_id);
+        }
+
+        let messages: Vec<_> = all_messages
+            .into_iter()
+            .filter(|m| m.sender_id.is_some_and(|sid| participants.contains(&sid)))
+            .collect();
+
+        // Use the actual total count from DB rather than the filtered page size
         let total = self
             .message_repo
             .count_by_wish(wish_id)

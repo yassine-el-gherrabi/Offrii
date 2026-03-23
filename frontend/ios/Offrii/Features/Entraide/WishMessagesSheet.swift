@@ -4,6 +4,7 @@ import SwiftUI
 
 struct WishMessagesSheet: View {
     let wishId: UUID
+    var readOnly: Bool = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var messages: [WishMessage] = []
@@ -15,13 +16,18 @@ struct WishMessagesSheet: View {
     @State private var hasMorePages = false
     @State private var pollingTask: Task<Void, Never>?
     @State private var lastActivityTime = Date()
+    @State private var showError = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if isLoading && messages.isEmpty {
-                    Spacer()
-                    ProgressView()
+                    VStack(spacing: OffriiTheme.spacingSM) {
+                        ForEach(0..<5, id: \.self) { _ in
+                            SkeletonRow(height: 56)
+                        }
+                    }
+                    .padding(.top, OffriiTheme.spacingBase)
                     Spacer()
                 } else if messages.isEmpty {
                     Spacer()
@@ -35,7 +41,9 @@ struct WishMessagesSheet: View {
                     messageList
                 }
 
-                inputBar
+                if !readOnly {
+                    inputBar
+                }
             }
             .background(OffriiTheme.background)
             .navigationTitle(NSLocalizedString("entraide.action.messages", comment: ""))
@@ -52,6 +60,14 @@ struct WishMessagesSheet: View {
         }
         .onDisappear {
             pollingTask?.cancel()
+        }
+        .alert(
+            NSLocalizedString("common.error", comment: ""),
+            isPresented: $showError
+        ) {
+            Button(NSLocalizedString("common.ok", comment: ""), role: .cancel) {}
+        } message: {
+            Text(NSLocalizedString("error.serverError", comment: ""))
         }
     }
 
@@ -104,7 +120,7 @@ struct WishMessagesSheet: View {
 
     // MARK: - Input Bar
 
-    private let messageMaxLength = 2000
+    private let messageMaxLength = 500
 
     private var isMessageOverLimit: Bool {
         messageText.count > messageMaxLength
@@ -113,16 +129,12 @@ struct WishMessagesSheet: View {
     private var inputBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: OffriiTheme.spacingSM) {
-                TextField(
-                    NSLocalizedString("entraide.messages.placeholder", comment: ""),
+                LimitedTextEditor(
+                    placeholder: NSLocalizedString("entraide.messages.placeholder", comment: ""),
                     text: $messageText,
-                    axis: .vertical
+                    maxLength: messageMaxLength,
+                    lineLimit: 1...4
                 )
-                .font(OffriiTypography.body)
-                .lineLimit(1...4)
-                .padding(OffriiTheme.spacingSM)
-                .background(OffriiTheme.surface)
-                .cornerRadius(OffriiTheme.cornerRadiusMD)
 
                 Button {
                     Task { await sendMessage() }
@@ -141,16 +153,6 @@ struct WishMessagesSheet: View {
                         || isMessageOverLimit || isSending || sendCooldown
                 )
             }
-
-            if messageText.count > 1500 {
-                HStack {
-                    Spacer()
-                    Text("\(messageText.count)/\(messageMaxLength)")
-                        .font(.system(size: 11))
-                        .foregroundColor(isMessageOverLimit ? OffriiTheme.danger : OffriiTheme.textMuted)
-                }
-                .padding(.top, 4)
-            }
         }
         .padding(.horizontal, OffriiTheme.spacingBase)
         .padding(.vertical, OffriiTheme.spacingSM)
@@ -168,7 +170,7 @@ struct WishMessagesSheet: View {
             )
             messages = response.data
             hasMorePages = response.pagination.hasMore
-        } catch {}
+        } catch { /* Best-effort refresh */ }
         isLoading = false
     }
 
@@ -181,7 +183,7 @@ struct WishMessagesSheet: View {
             messages.insert(contentsOf: response.data, at: 0)
             hasMorePages = response.pagination.hasMore
             currentPage = nextPage
-        } catch {}
+        } catch { /* Best-effort refresh */ }
     }
 
     private func sendMessage() async {
@@ -200,7 +202,9 @@ struct WishMessagesSheet: View {
             sendCooldown = true
             try? await Task.sleep(for: .seconds(2))
             sendCooldown = false
-        } catch {}
+        } catch {
+            showError = true
+        }
         isSending = false
     }
 

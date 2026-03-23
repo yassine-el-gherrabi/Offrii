@@ -18,6 +18,7 @@ struct ItemDetailSheet: View {
     @State private var showShareToCircle = false
     @State private var showClaimConfirm = false
     @State private var showUnclaimConfirm = false
+    @State private var showReceivedConfirm = false
 
     var body: some View {
         NavigationStack {
@@ -157,8 +158,10 @@ struct ItemDetailSheet: View {
 
                             // Owner-only sections
                             if isOwnItem {
-                                // Shared with section
-                                sharedWithSection(item)
+                                // Shared with section (hidden when private)
+                                if !item.isPrivate {
+                                    sharedWithSection(item)
+                                }
 
                                 // Date
                                 HStack(spacing: OffriiTheme.spacingXS) {
@@ -183,67 +186,36 @@ struct ItemDetailSheet: View {
                                             variant: .primary,
                                             isLoading: viewModel.isUpdating
                                         ) {
-                                            Task {
-                                                if await viewModel.markPurchased() {
-                                                    dismiss()
-                                                }
-                                            }
+                                            showReceivedConfirm = true
                                         }
                                     }
 
                                     if item.isPurchased {
-                                        Button {
+                                        OffriiButton(
+                                            NSLocalizedString("wishlist.unarchive", comment: ""),
+                                            variant: .secondary
+                                        ) {
                                             Task {
                                                 if await viewModel.unarchive() {
                                                     dismiss()
                                                 }
                                             }
-                                        } label: {
-                                            HStack(spacing: OffriiTheme.spacingXS) {
-                                                Image(systemName: "arrow.uturn.backward")
-                                                Text(NSLocalizedString("wishlist.unarchive", comment: ""))
-                                            }
-                                            .font(OffriiTypography.subheadline)
-                                            .fontWeight(.medium)
-                                            .foregroundColor(OffriiTheme.textSecondary)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, OffriiTheme.spacingSM)
-                                            .background(OffriiTheme.textMuted.opacity(0.1))
-                                            .cornerRadius(OffriiTheme.cornerRadiusSM)
                                         }
                                     }
 
                                     HStack(spacing: OffriiTheme.spacingSM) {
-                                        Button {
+                                        OffriiButton(
+                                            NSLocalizedString("wishlist.edit", comment: ""),
+                                            variant: .secondary
+                                        ) {
                                             showEdit = true
-                                        } label: {
-                                            HStack(spacing: OffriiTheme.spacingXS) {
-                                                Image(systemName: "pencil")
-                                                Text(NSLocalizedString("wishlist.edit", comment: ""))
-                                            }
-                                            .font(OffriiTypography.subheadline)
-                                            .fontWeight(.medium)
-                                            .foregroundColor(OffriiTheme.primary)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, OffriiTheme.spacingSM)
-                                            .background(OffriiTheme.primary.opacity(0.1))
-                                            .cornerRadius(OffriiTheme.cornerRadiusSM)
                                         }
 
-                                        Button {
+                                        OffriiButton(
+                                            NSLocalizedString("common.delete", comment: ""),
+                                            variant: .danger
+                                        ) {
                                             showDeleteAlert = true
-                                        } label: {
-                                            HStack(spacing: OffriiTheme.spacingXS) {
-                                                Image(systemName: "trash")
-                                                Text(NSLocalizedString("common.delete", comment: ""))
-                                            }
-                                            .font(OffriiTypography.subheadline)
-                                            .fontWeight(.medium)
-                                            .foregroundColor(OffriiTheme.danger)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, OffriiTheme.spacingSM)
-                                            .background(OffriiTheme.danger.opacity(0.1))
-                                            .cornerRadius(OffriiTheme.cornerRadiusSM)
                                         }
                                     }
                                 }
@@ -315,6 +287,26 @@ struct ItemDetailSheet: View {
             } message: {
                 Text(NSLocalizedString("circles.detail.unclaimConfirm.message", comment: ""))
             }
+            .alert(
+                NSLocalizedString("wishlist.markReceived.title", comment: ""),
+                isPresented: $showReceivedConfirm
+            ) {
+                Button(NSLocalizedString("wishlist.markReceived.confirm", comment: "")) {
+                    Task {
+                        if await viewModel.markPurchased() {
+                            dismiss()
+                        }
+                    }
+                }
+                Button(NSLocalizedString("common.cancel", comment: ""), role: .cancel) {}
+            } message: {
+                Text(NSLocalizedString(
+                    viewModel.item?.isClaimed == true
+                        ? "wishlist.markReceived.messageClaimed"
+                        : "wishlist.markReceived.message",
+                    comment: ""
+                ))
+            }
             .sheet(isPresented: $showEdit) {
                 if let item = viewModel.item {
                     NavigationStack {
@@ -367,18 +359,18 @@ struct ItemDetailSheet: View {
                             .fontWeight(.semibold)
                     }
                     .foregroundColor(OffriiTheme.primary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, OffriiTheme.spacingSM)
+                    .background(OffriiTheme.primary.opacity(0.08))
+                    .cornerRadius(OffriiTheme.cornerRadiusSM)
 
-                    Button { showUnclaimConfirm = true } label: {
-                        Text(NSLocalizedString("circles.detail.unclaim", comment: ""))
-                            .font(OffriiTypography.caption)
-                            .fontWeight(.medium)
-                            .foregroundColor(OffriiTheme.textSecondary)
+                    OffriiButton(
+                        NSLocalizedString("circles.detail.unclaim", comment: ""),
+                        variant: .ghost
+                    ) {
+                        showUnclaimConfirm = true
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, OffriiTheme.spacingSM)
-                .background(OffriiTheme.primary.opacity(0.08))
-                .cornerRadius(OffriiTheme.cornerRadiusSM)
                 .padding(.horizontal, OffriiTheme.spacingLG)
                 .padding(.top, OffriiTheme.spacingBase)
             } else if let claimedName = item.claimedName {

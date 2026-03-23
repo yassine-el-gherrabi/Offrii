@@ -45,6 +45,7 @@ Thumbs.db
 # Docker
 docker-compose.override.yml
 jwt-keys/
+backend/jwt-keys
 
 # Build
 *.log
@@ -62,3 +63,25 @@ coverage/
 KANBAN-TICKETS.md
 apns-keys/
 AuthKey_*.p8
+
+# Local tools
+.wrangler/
+.playwright-mcp/
+
+# Design / non-code assets (belong in Figma/Drive, not git)
+UI design proto/
+*.docx
+
+# Google OAuth plist (contains client ID, not secret)
+client_*.plist
+
+# Screenshots (taken during setup/debug)
+Capture d'*
+screencapture-*
+error-page.png
+shared-page-*.png
+claudedocs/
+
+# Dossier CDA (local only)
+dossier-cda/
+dossier-cda-react/

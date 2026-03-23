@@ -24,7 +24,7 @@ private enum ShareScope: String, CaseIterable {
     case selection
 }
 
-private enum LinkTTL: String, CaseIterable {
+enum LinkTTL: String, CaseIterable {
     case oneDay
     case oneWeek
     case oneMonth
@@ -78,6 +78,8 @@ struct WishlistShareSheet: View {
     @State private var selectedCircleIds: Set<UUID> = []
     @State private var isSharing = false
     @State private var shareRules: [UUID: CircleShareRuleSummary] = [:]
+    @State private var circleToStopSharing: UUID?
+    @State private var stoppedCircleIds: Set<UUID> = []
 
     // Links
     @State private var shareLinks: [ShareLinkResponse] = []
@@ -159,6 +161,25 @@ struct WishlistShareSheet: View {
                 }
             } message: {
                 Text(NSLocalizedString("share.deleteLink.message", comment: ""))
+            }
+            .alert(
+                NSLocalizedString("share.stopSharing.title", comment: ""),
+                isPresented: Binding(
+                    get: { circleToStopSharing != nil },
+                    set: { if !$0 { circleToStopSharing = nil } }
+                )
+            ) {
+                Button(NSLocalizedString("share.stopSharing", comment: ""), role: .destructive) {
+                    if let id = circleToStopSharing {
+                        Task { await stopSharing(circleId: id) }
+                    }
+                    circleToStopSharing = nil
+                }
+                Button(NSLocalizedString("common.cancel", comment: ""), role: .cancel) {
+                    circleToStopSharing = nil
+                }
+            } message: {
+                Text(NSLocalizedString("share.stopSharing.message", comment: ""))
             }
         }
     }
@@ -362,7 +383,8 @@ struct WishlistShareSheet: View {
 
     @ViewBuilder
     private func circleShareStatus(_ circle: OffriiCircle) -> some View {
-        let sharedCount = items.filter { $0.sharedCircles.contains(where: { $0.id == circle.id }) }.count
+        let wasStopped = stoppedCircleIds.contains(circle.id)
+        let sharedCount = wasStopped ? 0 : items.filter { $0.sharedCircles.contains(where: { $0.id == circle.id }) }.count
         let totalActive = items.filter { $0.isActive && !$0.isPrivate }.count
         let ruleMode = shareRules[circle.id]?.shareMode
 
@@ -394,50 +416,65 @@ struct WishlistShareSheet: View {
         }
     }
 
+    @ViewBuilder
     private func circleCheckRow(_ circle: OffriiCircle) -> some View {
         let isSelected = selectedCircleIds.contains(circle.id)
-        let isRuleAll = shareRules[circle.id]?.shareMode == "all"
+        let hasRule = shareRules[circle.id]?.shareMode != nil
+            && shareRules[circle.id]?.shareMode != "selection"
 
-        return Button {
-            withAnimation(OffriiAnimation.snappy) {
-                if isSelected {
-                    selectedCircleIds.remove(circle.id)
-                } else {
-                    selectedCircleIds.insert(circle.id)
-                }
+        let rowContent = HStack(spacing: OffriiTheme.spacingMD) {
+            circleAvatar(circle)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(circle.name ?? NSLocalizedString("circles.unnamed", comment: ""))
+                    .font(OffriiTypography.body)
+                    .foregroundColor(OffriiTheme.text)
+
+                circleShareStatus(circle)
             }
-        } label: {
-            HStack(spacing: OffriiTheme.spacingMD) {
-                circleAvatar(circle)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(circle.name ?? NSLocalizedString("circles.unnamed", comment: ""))
-                        .font(OffriiTypography.body)
-                        .foregroundColor(OffriiTheme.text)
+            Spacer()
 
-                    circleShareStatus(circle)
+            if hasRule {
+                Button {
+                    circleToStopSharing = circle.id
+                } label: {
+                    Text(NSLocalizedString("share.stopSharing", comment: ""))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(OffriiTheme.danger)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(OffriiTheme.danger.opacity(0.08))
+                        .cornerRadius(OffriiTheme.cornerRadiusSM)
                 }
-
-                Spacer()
-
-                if isRuleAll {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundColor(OffriiTheme.primary)
-                } else {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 22))
-                        .foregroundColor(isSelected ? OffriiTheme.primary : OffriiTheme.textMuted)
-                }
+                .buttonStyle(.plain)
+            } else {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundColor(isSelected ? OffriiTheme.primary : OffriiTheme.textMuted)
             }
-            .padding(OffriiTheme.spacingBase)
-            .background(isSelected ? OffriiTheme.primary.opacity(0.05) : OffriiTheme.card)
-            .cornerRadius(OffriiTheme.cornerRadiusLG)
-            .opacity(isRuleAll ? 0.7 : 1.0)
         }
-        .buttonStyle(.plain)
-        .disabled(isRuleAll)
-        .animation(OffriiAnimation.snappy, value: isSelected)
+        .padding(OffriiTheme.spacingBase)
+        .background(isSelected ? OffriiTheme.primary.opacity(0.05) : OffriiTheme.card)
+        .cornerRadius(OffriiTheme.cornerRadiusLG)
+
+        if hasRule {
+            rowContent
+        } else {
+            Button {
+                withAnimation(OffriiAnimation.snappy) {
+                    if isSelected {
+                        selectedCircleIds.remove(circle.id)
+                    } else {
+                        selectedCircleIds.insert(circle.id)
+                    }
+                }
+            } label: {
+                rowContent
+            }
+            .buttonStyle(.plain)
+            .animation(OffriiAnimation.snappy, value: isSelected)
+        }
     }
 
     private var shareToCirclesButton: some View {
@@ -795,13 +832,16 @@ struct WishlistShareSheet: View {
             circles = try await circlesTask
             let rules = try await rulesTask
             shareRules = Dictionary(uniqueKeysWithValues: rules.map { ($0.circleId, $0) })
-        } catch {}
+        } catch { /* Best-effort refresh */ }
         isLoadingCircles = false
     }
 
     private func loadShareLinks() async {
         isLoadingLinks = true
-        do { shareLinks = try await APIClient.shared.request(.listShareLinks) } catch {}
+        do {
+            let response: PaginatedResponse<ShareLinkResponse> = try await APIClient.shared.request(.listShareLinks)
+            shareLinks = response.data
+        } catch { /* Best-effort refresh */ }
         isLoadingLinks = false
     }
 
@@ -831,7 +871,9 @@ struct WishlistShareSheet: View {
                         )
                     }
                 }
-            } catch {}
+            } catch {
+                showToast(NSLocalizedString("error.serverError", comment: ""))
+            }
         }
 
         // Refresh share rules state
@@ -894,6 +936,21 @@ struct WishlistShareSheet: View {
             withAnimation { shareLinks.removeAll { $0.id == id } }
             OffriiHaptics.success()
             showToast(NSLocalizedString("share.linkDeleted", comment: ""))
+        } catch {
+            OffriiHaptics.error()
+        }
+    }
+
+    private func stopSharing(circleId: UUID) async {
+        do {
+            try await CircleService.shared.setShareRule(
+                circleId: circleId, mode: "selection"
+            )
+            withAnimation {
+                shareRules.removeValue(forKey: circleId)
+                stoppedCircleIds.insert(circleId)
+            }
+            OffriiHaptics.success()
         } catch {
             OffriiHaptics.error()
         }

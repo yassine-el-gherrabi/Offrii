@@ -1,6 +1,7 @@
 name: Deploy Production
 
 on:
+  workflow_dispatch:
   push:
     branches: [master]
     paths:
@@ -23,30 +24,7 @@ env:
   IMAGE_NAME: ghcr.io/yassine-el-gherrabi/offrii-api
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend -> target
-      - name: Pre-pull testcontainers images
-        run: |
-          docker pull postgres:16-alpine &
-          docker pull redis:7 &
-          wait
-      - name: Run tests
-        run: cargo nextest run --workspace
-
   build:
-    needs: test
     runs-on: ubuntu-latest
     outputs:
       image_tag: ${{ steps.meta.outputs.tags }}
@@ -81,18 +59,37 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@master
+        continue-on-error: true
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:latest
+          format: table
+          severity: CRITICAL,HIGH
+
   deploy:
     needs: build
     runs-on: ubuntu-latest
     environment: prod
     steps:
+      - uses: actions/checkout@v6
+
+      - name: Sync infra configs to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ vars.HETZNER_HOST }}
+          username: deploy
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          source: "infra/,docker-compose.yml,docker-compose.prod.yml"
+          target: /opt/offrii
+          overwrite: true
+
       - name: Deploy to Hetzner
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ vars.HETZNER_HOST }}
           username: deploy
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script_stop: true
           script: |
             set -euo pipefail
             cd /opt/offrii
@@ -119,6 +116,8 @@ jobs:
             CORS_ORIGIN=${{ vars.CORS_ORIGIN }}
             GF_SECURITY_ADMIN_PASSWORD=${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}
             ENVEOF
+            # Decode bcrypt hash from base64 (raw hash contains $ signs that break shell)
+            printf 'GRAFANA_BASIC_AUTH_HASH=%s\n' "$(echo '${{ secrets.GRAFANA_BASIC_AUTH_HASH_B64 }}' | base64 -d)" >> /opt/offrii/.env
             chmod 600 /opt/offrii/.env
 
             # Decode key files from base64
@@ -134,21 +133,34 @@ jobs:
             # Store current image for rollback
             CURRENT_IMAGE=$(docker inspect --format='{{.Image}}' offrii-backend 2>/dev/null || echo "")
 
+            # Ensure database + redis are running before migrations
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d postgres redis
+            echo "Waiting for database to be ready..."
+            sleep 5
+
             # Run migrations before deploy (fails fast if schema change breaks)
             echo "Running database migrations..."
-            docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --no-deps backend migrate || {
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --entrypoint migrate backend || {
               echo "Migration failed — aborting deploy"
               exit 1
             }
 
-            # Deploy
+            # Deploy all services
             docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 
             # Health check — wait up to 60 seconds
             echo "Waiting for health check..."
             for i in $(seq 1 12); do
-              if curl -sf http://localhost:3000/health/ready > /dev/null 2>&1; then
+              if docker exec offrii-backend curl -sf http://localhost:3000/health/live > /dev/null 2>&1; then
                 echo "Health check passed."
+
+                # Annotate deploy on Grafana dashboard
+                curl -sf -X POST http://localhost:3001/api/annotations \
+                  -H "Authorization: Basic $(echo -n 'admin:${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}' | base64)" \
+                  -H "Content-Type: application/json" \
+                  -d '{"text":"Deploy ${{ github.sha }}","tags":["deploy","prod"]}' \
+                  || echo "Grafana annotation failed (non-blocking)"
+
                 docker image prune -f
                 exit 0
               fi

@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{NaiveTime, Timelike};
-use chrono_tz::Tz;
 use uuid::Uuid;
 
 use crate::dto::categories::CategoryResponse;
@@ -18,6 +16,10 @@ pub struct PgUserService {
     user_repo: Arc<dyn traits::UserRepo>,
     item_repo: Arc<dyn traits::ItemRepo>,
     category_repo: Arc<dyn traits::CategoryRepo>,
+    circle_svc: Arc<dyn traits::CircleService>,
+    friend_svc: Arc<dyn traits::FriendService>,
+    community_wish_svc: Arc<dyn traits::CommunityWishService>,
+    wish_message_svc: Arc<dyn traits::WishMessageService>,
 }
 
 impl PgUserService {
@@ -25,11 +27,19 @@ impl PgUserService {
         user_repo: Arc<dyn traits::UserRepo>,
         item_repo: Arc<dyn traits::ItemRepo>,
         category_repo: Arc<dyn traits::CategoryRepo>,
+        circle_svc: Arc<dyn traits::CircleService>,
+        friend_svc: Arc<dyn traits::FriendService>,
+        community_wish_svc: Arc<dyn traits::CommunityWishService>,
+        wish_message_svc: Arc<dyn traits::WishMessageService>,
     ) -> Self {
         Self {
             user_repo,
             item_repo,
             category_repo,
+            circle_svc,
+            friend_svc,
+            community_wish_svc,
+            wish_message_svc,
         }
     }
 }
@@ -53,14 +63,7 @@ impl traits::UserService for PgUserService {
         req: &UpdateProfileRequest,
     ) -> Result<UserProfileResponse, AppError> {
         // If nothing to update, just return current profile
-        if req.display_name.is_none()
-            && req.username.is_none()
-            && req.reminder_freq.is_none()
-            && req.reminder_time.is_none()
-            && req.timezone.is_none()
-            && req.locale.is_none()
-            && req.avatar_url.is_none()
-        {
+        if req.display_name.is_none() && req.username.is_none() && req.avatar_url.is_none() {
             return self.get_profile(user_id).await;
         }
 
@@ -86,51 +89,12 @@ impl traits::UserService for PgUserService {
             }
         }
 
-        // Validate reminder_freq if provided
-        if let Some(ref freq) = req.reminder_freq {
-            const VALID_FREQS: &[&str] = &["never", "daily", "weekly", "monthly"];
-            if !VALID_FREQS.contains(&freq.as_str()) {
-                return Err(AppError::BadRequest(
-                    "reminder_freq must be one of: never, daily, weekly, monthly".into(),
-                ));
-            }
-        }
-
-        // Validate timezone if provided
-        if let Some(ref tz) = req.timezone {
-            tz.parse::<Tz>()
-                .map_err(|_| AppError::BadRequest(format!("invalid timezone: {tz}")))?;
-        }
-
-        // Compute utc_reminder_hour if timezone or reminder_time changed
-        let utc_hour = if req.timezone.is_some() || req.reminder_time.is_some() {
-            // Need current user data to fill in unchanged fields
-            let current = self
-                .user_repo
-                .find_by_id(user_id)
-                .await
-                .map_err(AppError::Internal)?
-                .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-
-            let tz_str = req.timezone.as_deref().unwrap_or(&current.timezone);
-            let time = req.reminder_time.unwrap_or(current.reminder_time);
-
-            Some(compute_utc_hour(time, tz_str)?)
-        } else {
-            None
-        };
-
         let user = self
             .user_repo
             .update_profile(
                 user_id,
                 req.display_name.as_deref(),
                 req.username.as_deref(),
-                req.reminder_freq.as_deref(),
-                req.reminder_time,
-                req.timezone.as_deref(),
-                utc_hour,
-                req.locale.as_deref(),
                 req.avatar_url.as_ref().map(|v| v.as_deref()),
             )
             .await
@@ -160,10 +124,35 @@ impl traits::UserService for PgUserService {
             .await
             .map_err(AppError::Internal)?;
 
+        let (circles, _) = self.circle_svc.list_circles(user_id, i64::MAX, 0).await?;
+
+        let (friends, _) = self.friend_svc.list_friends(user_id, i64::MAX, 0).await?;
+
+        let (community_wishes, _) = self
+            .community_wish_svc
+            .list_my_wishes(user_id, i64::MAX, 0)
+            .await?;
+
+        // Collect messages from all user's wishes
+        let mut wish_messages = Vec::new();
+        for wish in &community_wishes {
+            if let Ok(paginated) = self
+                .wish_message_svc
+                .list_messages(wish.id, user_id, 1, 1000, 0)
+                .await
+            {
+                wish_messages.extend(paginated.data);
+            }
+        }
+
         Ok(UserDataExport {
             profile: UserProfileResponse::from(&user),
             items: items.into_iter().map(ItemResponse::from).collect(),
             categories: categories.into_iter().map(CategoryResponse::from).collect(),
+            circles,
+            friends,
+            community_wishes,
+            wish_messages,
             exported_at: chrono::Utc::now(),
         })
     }
@@ -181,70 +170,14 @@ impl traits::UserService for PgUserService {
 
         Ok(())
     }
-}
 
-/// Convert a local reminder time + timezone into the UTC hour (0-23).
-fn compute_utc_hour(local_time: NaiveTime, timezone: &str) -> Result<i16, AppError> {
-    use chrono::TimeZone;
-
-    let tz: Tz = timezone
-        .parse()
-        .map_err(|_| AppError::BadRequest(format!("invalid timezone: {timezone}")))?;
-
-    // Use today's date to get current offset (handles DST)
-    let today = chrono::Utc::now().date_naive();
-    let local_dt = tz
-        .from_local_datetime(&today.and_time(local_time))
-        .earliest()
-        .ok_or_else(|| {
-            AppError::BadRequest("ambiguous or invalid local time for timezone".into())
-        })?;
-
-    let utc_dt = local_dt.with_timezone(&chrono::Utc);
-    Ok(utc_dt.time().hour() as i16)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compute_utc_hour_utc() {
-        let time = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-        let hour = compute_utc_hour(time, "UTC").unwrap();
-        assert_eq!(hour, 10);
-    }
-
-    #[test]
-    fn compute_utc_hour_paris() {
-        let time = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-        let hour = compute_utc_hour(time, "Europe/Paris").unwrap();
-        // Paris is UTC+1 (winter) or UTC+2 (summer)
-        assert!(hour == 8 || hour == 9, "expected 8 or 9, got {hour}");
-    }
-
-    #[test]
-    fn invalid_timezone_error() {
-        let time = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-        let result = compute_utc_hour(time, "Invalid/Timezone");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn compute_utc_hour_new_york() {
-        // America/New_York is UTC-5 (winter) or UTC-4 (summer)
-        let time = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-        let hour = compute_utc_hour(time, "America/New_York").unwrap();
-        assert!(hour == 14 || hour == 15, "expected 14 or 15, got {hour}");
-    }
-
-    #[test]
-    fn compute_utc_hour_midnight_crossing() {
-        // Pacific/Auckland is UTC+12/+13 — 2:00 local → should wrap to previous day UTC
-        let time = NaiveTime::from_hms_opt(2, 0, 0).unwrap();
-        let hour = compute_utc_hour(time, "Pacific/Auckland").unwrap();
-        // 2:00 NZST (UTC+12) → 14:00 UTC previous day
-        // 2:00 NZDT (UTC+13) → 13:00 UTC previous day
-        assert!(hour == 13 || hour == 14, "expected 13 or 14, got {hour}");
+    async fn find_display_names(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>, AppError> {
+        self.user_repo
+            .find_display_names(ids)
+            .await
+            .map_err(AppError::Internal)
     }
 }

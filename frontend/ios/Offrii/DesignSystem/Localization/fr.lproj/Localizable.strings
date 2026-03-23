@@ -44,6 +44,10 @@
 "auth.welcomeNew" = "Bienvenue !";
 "auth.emailOrUsername" = "Email ou nom d'utilisateur";
 "auth.passwordHint" = "8 caractères minimum";
+"auth.terms.prefix" = "En créant un compte, vous acceptez nos ";
+"auth.terms.cgu" = "CGU";
+"auth.terms.and" = " et notre ";
+"auth.terms.privacy" = "Politique de confidentialité";
 
 /* Errors */
 "error.emailTaken" = "Cet email est déjà utilisé";
@@ -66,6 +70,9 @@
 "auth.resendLimitReached" = "Trop de renvois, réessaie plus tard";
 "error.passwordMismatch" = "Les mots de passe ne correspondent pas";
 "error.usernameTaken" = "Ce nom d'utilisateur est déjà pris";
+"error.emailTaken" = "Cette adresse email est déjà utilisée";
+"error.tooManyRequests" = "Veuillez patienter avant de réessayer";
+"error.emailInvalid" = "Adresse email invalide";
 "error.usernameInvalid" = "3-30 caractères, lettres minuscules, chiffres et _";
 "error.loadProfileFailed" = "Impossible de charger le profil";
 "error.emailUsesGoogle" = "Cet email est lié à un compte Google. Connecte-toi avec Google.";
@@ -129,6 +136,10 @@
 "wishlist.claimed.web" = "Réservé par %@ (via lien)";
 "wishlist.unclaim.web" = "Retirer la réservation";
 "wishlist.markReceived" = "Marquer reçu";
+"wishlist.markReceived.title" = "Marquer comme reçu ?";
+"wishlist.markReceived.messageClaimed" = "La personne qui a réservé sera notifiée.";
+"wishlist.markReceived.message" = "Cette envie sera archivée dans vos envies reçues.";
+"wishlist.markReceived.confirm" = "Confirmer";
 "wishlist.share" = "Partager";
 "wishlist.edit" = "Modifier";
 "wishlist.sort.date" = "Date";
@@ -152,9 +163,6 @@
 
 /* Profile */
 "profile.title" = "Profil";
-"profile.reminders" = "Rappels";
-"profile.reminderFrequency" = "Fréquence";
-"profile.reminderTime" = "Heure";
 "profile.shares" = "Partages";
 "profile.data" = "Données";
 "profile.exportData" = "Exporter mes données";
@@ -165,18 +173,25 @@
 "profile.deleteAccount.placeholder" = "SUPPRIMER";
 "profile.legal" = "Mentions légales";
 "profile.privacy" = "Politique de confidentialité";
+"profile.terms" = "Conditions d'utilisation";
 "profile.username" = "Nom d'utilisateur";
 "profile.editUsername" = "Modifier le nom d'utilisateur";
+"profile.editProfile" = "Modifier le profil";
+"profile.changePassword" = "Mot de passe";
+"profile.currentPassword" = "Mot de passe actuel";
+"profile.newPassword" = "Nouveau mot de passe";
+"profile.confirmPassword" = "Confirmer le nouveau mot de passe";
+"profile.passwordChanged" = "Votre mot de passe a bien été modifié.";
+"profile.displayNamePlaceholder" = "Votre prénom ou pseudo";
+"profile.emailChangeHint" = "Un email de vérification sera envoyé à cette nouvelle adresse.";
+"error.wrongPassword" = "Mot de passe actuel incorrect";
 "profile.usernamePlaceholder" = "ex : marie_dupont";
+"profile.editEmail" = "Modifier l'email";
+"profile.emailPlaceholder" = "ex : marie@exemple.fr";
+"profile.emailChangeSuccess" = "Un email de vérification a été envoyé à votre nouvelle adresse. Cliquez sur le lien pour confirmer le changement.";
 "profile.account" = "Compte";
 "profile.replayTutorial" = "Revoir le tutoriel";
 "profile.resetTips" = "Réinitialiser les astuces";
-
-/* Reminder frequency */
-"reminder.never" = "Jamais";
-"reminder.daily" = "Quotidien";
-"reminder.weekly" = "Hebdomadaire";
-"reminder.monthly" = "Mensuel";
 
 /* Placeholder */
 "comingSoon.title" = "Bientôt disponible";
@@ -207,6 +222,8 @@
 "circles.event.itemUnclaimed" = "%@ a annulé la réservation de %@";
 "circles.event.memberJoined" = "%@ a rejoint le cercle";
 "circles.event.memberLeft" = "%@ a quitté le cercle";
+"circles.event.shareRuleSet" = "%@ partage ses envies avec le cercle";
+"circles.event.shareRuleRemoved" = "%@ a arrêté de partager ses envies";
 "circles.invite.title" = "Inviter des amis";
 "circles.invite.noFriends" = "Aucun ami à inviter.\nAjoutez d'abord des amis !";
 "circles.invite.alreadyMember" = "Déjà membre";
@@ -217,6 +234,16 @@
 "circles.members.leave" = "Quitter le cercle";
 "circles.members.leaveConfirm.title" = "Quitter le cercle ?";
 "circles.members.leaveConfirm.message" = "Vous ne verrez plus les envies partagées dans ce cercle.";
+"circles.removeMember.title" = "Retirer ce membre ?";
+"circles.removeMember.message" = "Retirer %@ du cercle ?";
+"circles.transferOwnership.title" = "Transférer la propriété ?";
+"circles.transferOwnership.action" = "Transférer";
+"circles.transferOwnership.message" = "%@ deviendra propriétaire du cercle. Vous resterez membre.";
+"circles.deleteCircle" = "Supprimer le cercle";
+"circles.deleteCircle.title" = "Supprimer ce cercle ?";
+"circles.deleteCircle.message" = "Le cercle et tous ses partages seront supprimés. Cette action est irréversible.";
+"circles.deleteCircle.confirm" = "Supprimer";
+"circles.deleteCircle.transferFirst" = "Transférer d'abord";
 "circles.search.placeholder" = "Rechercher...";
 "circles.filter.all" = "Tous";
 "circles.filter.groups" = "Cercles";
@@ -288,7 +315,6 @@
 
 /* Entraide */
 "entraide.title" = "Entraide";
-"entraide.subtitle" = "Des gestes simples, des impacts réels";
 "entraide.empty" = "Aucun besoin pour le moment";
 "entraide.emptySubtitle" = "Soyez le premier à publier un besoin";
 "entraide.anonymous" = "Anonyme";
@@ -352,6 +378,7 @@
 "entraide.action.reject" = "Rejeter l'offre";
 "entraide.action.withdraw" = "Se retirer";
 "entraide.action.messages" = "Messages";
+"entraide.action.viewMessages" = "Voir les messages";
 "entraide.action.offerSuccess" = "Merci pour votre générosité !";
 "entraide.action.closeSuccess" = "Besoin fermé.";
 "entraide.action.rejectSuccess" = "Offre déclinée.";
@@ -390,9 +417,12 @@
 "entraide.report.subtitle" = "Choisissez la raison du signalement";
 "entraide.report.submit" = "Envoyer le signalement";
 "entraide.report.success" = "Merci pour votre signalement. Notre équipe va examiner ce besoin.";
+"entraide.action.reopen" = "Rouvrir le besoin";
 "entraide.action.reopenSuccess" = "Votre besoin est en cours de re-vérification.";
 "entraide.wishLimit.title" = "Limite atteinte";
 "entraide.wishLimit.message" = "Vous avez déjà 3 besoins actifs. Fermez-en un ou attendez qu'un soit comblé avant d'en publier un nouveau.";
+"entraide.eligibility.title" = "Fonctionnalité indisponible";
+"entraide.eligibility.message" = "Votre compte est trop récent et votre email doit être vérifié pour utiliser l'Entraide.";
 "entraide.eligibility.tooRecent" = "Votre compte est trop récent pour participer à l'Entraide.";
 "entraide.eligibility.emailNotVerified" = "Vérifiez votre email pour participer à l'Entraide.";
 "entraide.eligibility.resend" = "Renvoyer le lien";
@@ -434,8 +464,6 @@
 "tip.entraide.browse" = "Filtre les besoins par catégorie pour trouver qui aider";
 "tip.entraide.offer" = "Propose ton aide. Tu pourras envoyer un message à la personne";
 "tip.profile.username" = "Choisis un username pour que tes amis te trouvent";
-"tip.profile.reminders" = "Active les rappels pour ne jamais oublier l'envie d'un ami";
-
 /* Profile - Données & Légal */
 "profile.dataAndLegal" = "Données & Légal";
 
@@ -521,8 +549,6 @@
 "progress.step.firstFriend.sub" = "Recherche par nom d'utilisateur";
 "progress.step.firstCircle" = "Crée un cercle";
 "progress.step.firstCircle.sub" = "Famille, amis, collègues...";
-"progress.step.reminders" = "Active les rappels";
-"progress.step.reminders.sub" = "Pour ne rien oublier";
 "progress.step.pushNotifications" = "Active les notifications";
 "progress.step.pushNotifications.sub" = "Sois alerté quand quelqu'un réserve une envie";
 "progress.emailSent.title" = "Email envoyé";
@@ -624,6 +650,8 @@
 "share.ttl.oneWeek" = "1 sem.";
 "share.ttl.oneMonth" = "1 mois";
 "share.ttl.threeMonths" = "3 mois";
+"share.expiration" = "Date d'expiration";
+"share.expirationHint" = "Le lien ne fonctionnera plus après cette date";
 "share.linkActive" = "Lien actif";
 "share.linkActiveHint" = "Désactiver pour bloquer l'accès sans supprimer";
 "share.expiresAt" = "Expire dans";
@@ -641,6 +669,9 @@
 "share.seesAllList" = "Voit toute la liste";
 "share.ruleAll" = "Toute la liste partagée";
 "share.ruleCategories" = "%d catégories partagées";
+"share.stopSharing" = "Arrêter le partage";
+"share.stopSharing.title" = "Arrêter le partage ?";
+"share.stopSharing.message" = "Ce cercle ne verra plus vos envies automatiquement.";
 "share.scopeCategories" = "Par catégories";
 "share.deleteLink.title" = "Supprimer le lien";
 "share.deleteLink.message" = "Les personnes ayant ce lien ne pourront plus accéder à vos envies.";
@@ -699,6 +730,8 @@
 "wishlist.privateHint" = "Ne sera pas visible dans les liens de partage";
 "wishlist.privateWarning.title" = "Retirer des partages ?";
 "wishlist.privateWarning.message" = "Cette envie est partagée avec des cercles. La rendre privée la retirera de tous les partages.";
+"wishlist.publicWarning.title" = "Rendre public ?";
+"wishlist.publicWarning.message" = "L'envie sera de nouveau visible, mais les partages précédents ne seront pas restaurés. Vous devrez la repartager manuellement.";
 "item.sharedWith" = "Partagé avec";
 "item.links" = "Liens";
 
@@ -767,6 +800,9 @@
 "notif.item_unclaimed" = "Ton envie n'est plus réservée";
 "notif.item_received" = "Cadeau reçu !";
 "notif.item_unarchived" = "Une envie est de retour";
+"push.wish_message.title" = "Nouveau message";
+"push.wish_message.body" = "%@ vous a envoyé un message";
+"notif.wish_message" = "%@ vous a envoyé un message";
 
 /* Réglage notifications push */
 "profile.notifications" = "Notifications";
@@ -787,6 +823,10 @@
 "profile.memberSince" = "Membre depuis %@";
 "profile.myAccount" = "Mon compte";
 "profile.notifications" = "Notifications";
+"profile.appearance" = "Apparence";
+"profile.appearance.system" = "Automatique";
+"profile.appearance.light" = "Clair";
+"profile.appearance.dark" = "Sombre";
 "profile.notifications.push" = "Notifications push";
 "profile.notifications.on" = "Activées";
 "profile.notifications.off" = "Désactivées";

@@ -121,21 +121,15 @@ struct CircleActivityFeed: View {
         case "item_unclaimed": return "gift"
         case "item_received": return "checkmark.circle.fill"
         case "member_joined": return "person.badge.plus"
-        case "member_left":   return "person.badge.minus"
-        default:              return "bell.fill"
+        case "member_left":          return "person.badge.minus"
+        case "share_rule_set":       return "square.and.arrow.up.on.square"
+        case "share_rule_removed":   return "square.and.arrow.up.on.square.fill"
+        default:                     return "bell.fill"
         }
     }
 
-    private func colorForEvent(_ type: String) -> Color {
-        switch type {
-        case "item_shared":   return OffriiTheme.primary
-        case "item_claimed":  return OffriiTheme.success
-        case "item_unclaimed": return OffriiTheme.accent
-        case "item_received": return OffriiTheme.success
-        case "member_joined": return OffriiTheme.primary
-        case "member_left":   return OffriiTheme.textMuted
-        default:              return OffriiTheme.textSecondary
-        }
+    private func colorForEvent(_: String) -> Color {
+        OffriiTheme.primary
     }
 
     private func descriptionForEvent(_ event: CircleEventResponse) -> String {
@@ -159,6 +153,10 @@ struct CircleActivityFeed: View {
         case "member_left":
             let target = event.targetUsername ?? actor
             return String(format: NSLocalizedString("circles.event.memberLeft", comment: ""), target)
+        case "share_rule_set":
+            return String(format: NSLocalizedString("circles.event.shareRuleSet", comment: ""), actor)
+        case "share_rule_removed":
+            return String(format: NSLocalizedString("circles.event.shareRuleRemoved", comment: ""), actor)
         default:
             return event.eventType
         }

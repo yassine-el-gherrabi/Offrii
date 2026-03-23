@@ -61,8 +61,16 @@ struct EntraideView: View {
     private var displayCount: Int {
         switch selectedSegment {
         case 0:  return viewModel.filteredWishes.count
-        case 1:  return myNeedsViewModel.wishes.count
-        default: return viewModel.myOfferWishes.count
+        case 1:
+            if let cat = viewModel.selectedCategory {
+                return myNeedsViewModel.wishes.filter { $0.category == cat }.count
+            }
+            return myNeedsViewModel.wishes.count
+        default:
+            if let cat = viewModel.selectedCategory {
+                return viewModel.myOfferWishes.filter { $0.category == cat }.count
+            }
+            return viewModel.myOfferWishes.count
         }
     }
 
@@ -84,26 +92,21 @@ struct EntraideView: View {
                             EntraideMyNeedsContent(
                                 viewModel: myNeedsViewModel,
                                 selectedWishId: $selectedWishId,
-                                showCreateSheet: $showCreateSheet
+                                showCreateSheet: $showCreateSheet,
+                                selectedCategory: viewModel.selectedCategory
                             )
                         case 2:
                             EntraideMyOffersContent(
                                 viewModel: viewModel,
                                 selectedWishId: $selectedWishId,
-                                messagesWishId: $messagesWishId
+                                messagesWishId: $messagesWishId,
+                                selectedCategory: viewModel.selectedCategory
                             )
                         default:
                             EmptyView()
                         }
                     } header: {
                         VStack(spacing: 0) {
-                            Text(NSLocalizedString("entraide.subtitle", comment: ""))
-                                .font(.system(size: 13, weight: .regular).italic())
-                                .foregroundColor(OffriiTheme.textSecondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, OffriiTheme.spacingBase)
-                                .padding(.bottom, 2)
-
                             // Eligibility banner
                             if !isEligible {
                                 eligibilityBanner
@@ -235,9 +238,10 @@ struct EntraideView: View {
             Button(NSLocalizedString("common.cancel", comment: ""), role: .cancel) {}
         }
         .task {
-            await viewModel.loadWishes()
-            await viewModel.loadMyOffers()
-            await myNeedsViewModel.loadMyWishes()
+            async let wishes: Void = viewModel.loadWishes()
+            async let offers: Void = viewModel.loadMyOffers()
+            async let needs: Void = myNeedsViewModel.loadMyWishes()
+            _ = await (wishes, offers, needs)
             if let userId = authManager.currentUser?.id.uuidString {
                 let key = "entraide.hasVisited.\(userId)"
                 if !UserDefaults.standard.bool(forKey: key) {

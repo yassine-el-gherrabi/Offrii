@@ -1,7 +1,7 @@
 // swiftlint:disable file_length
 import PhotosUI
 import SwiftUI
-import UserNotifications
+@preconcurrency import UserNotifications
 
 // swiftlint:disable:next type_body_length
 struct ProfileView: View {
@@ -16,6 +16,7 @@ struct ProfileView: View {
     @State private var showAvatarPhotoPicker = false
     @State private var pushEnabled = false
     @State private var isResendingVerification = false
+    @State private var showError = false
 
     var body: some View {
         ZStack {
@@ -46,37 +47,15 @@ struct ProfileView: View {
                         icon: "person.fill"
                     ) {
                         VStack(spacing: 0) {
-                            // Display name
-                            Button {
-                                viewModel.editedDisplayName = viewModel.displayName
-                                viewModel.isEditingDisplayName = true
-                            } label: {
-                                profileRow(
-                                    title: NSLocalizedString("profile.displayName", comment: ""),
-                                    value: viewModel.displayName.isEmpty ? nil : viewModel.displayName
-                                )
-                            }
-
-                            Divider().padding(.leading, OffriiTheme.spacingBase)
-
-                            // Username
                             NavigationLink {
-                                UsernameEditView(viewModel: viewModel)
+                                ProfileEditView(viewModel: viewModel)
+                                    .environment(authManager)
                             } label: {
                                 profileRow(
-                                    title: NSLocalizedString("profile.username", comment: ""),
-                                    value: viewModel.username.isEmpty ? nil : "@\(viewModel.username)"
+                                    title: NSLocalizedString("profile.editProfile", comment: ""),
+                                    value: nil
                                 )
                             }
-
-                            Divider().padding(.leading, OffriiTheme.spacingBase)
-
-                            // Email (display only)
-                            profileRow(
-                                title: NSLocalizedString("profile.email", comment: ""),
-                                value: viewModel.truncatedEmail,
-                                showChevron: false
-                            )
 
                             Divider().padding(.leading, OffriiTheme.spacingBase)
 
@@ -86,6 +65,18 @@ struct ProfileView: View {
                             } label: {
                                 profileRow(
                                     title: NSLocalizedString("profile.photo", comment: ""),
+                                    value: nil
+                                )
+                            }
+
+                            Divider().padding(.leading, OffriiTheme.spacingBase)
+
+                            NavigationLink {
+                                ChangePasswordView()
+                                    .environment(authManager)
+                            } label: {
+                                profileRow(
+                                    title: NSLocalizedString("profile.changePassword", comment: ""),
                                     value: nil
                                 )
                             }
@@ -109,32 +100,12 @@ struct ProfileView: View {
                         }
                     }
 
-                    // Section 6: Mes engagements
+                    // Section 6: Apparence
                     profileSection(
-                        title: NSLocalizedString("profile.myCommitments", comment: ""),
-                        icon: "heart.circle.fill"
+                        title: NSLocalizedString("profile.appearance", comment: ""),
+                        icon: "paintbrush.fill"
                     ) {
-                        VStack(spacing: 0) {
-                            NavigationLink {
-                                ReservationsListView()
-                            } label: {
-                                profileRow(
-                                    title: NSLocalizedString("profile.commitments.reservations", comment: ""),
-                                    value: nil
-                                )
-                            }
-
-                            Divider().padding(.leading, OffriiTheme.spacingBase)
-
-                            NavigationLink {
-                                EntraideView()
-                            } label: {
-                                profileRow(
-                                    title: NSLocalizedString("profile.commitments.entraide", comment: ""),
-                                    value: nil
-                                )
-                            }
-                        }
+                        AppearancePicker()
                     }
 
                     // Section 7: Données & confidentialité
@@ -156,7 +127,7 @@ struct ProfileView: View {
                             Divider().padding(.leading, OffriiTheme.spacingBase)
 
                             NavigationLink {
-                                LegalView()
+                                LegalView(page: .mentions)
                             } label: {
                                 profileRow(
                                     title: NSLocalizedString("profile.legal", comment: ""),
@@ -167,10 +138,21 @@ struct ProfileView: View {
                             Divider().padding(.leading, OffriiTheme.spacingBase)
 
                             NavigationLink {
-                                LegalView(showPrivacy: true)
+                                LegalView(page: .privacy)
                             } label: {
                                 profileRow(
                                     title: NSLocalizedString("profile.privacy", comment: ""),
+                                    value: nil
+                                )
+                            }
+
+                            Divider().padding(.leading, OffriiTheme.spacingBase)
+
+                            NavigationLink {
+                                LegalView(page: .terms)
+                            } label: {
+                                profileRow(
+                                    title: NSLocalizedString("profile.terms", comment: ""),
                                     value: nil
                                 )
                             }
@@ -223,19 +205,6 @@ struct ProfileView: View {
         }
         .navigationTitle(NSLocalizedString("profile.navTitle", comment: ""))
         .navigationBarTitleDisplayMode(.inline)
-        .alert(
-            NSLocalizedString("profile.displayName.edit", comment: ""),
-            isPresented: $viewModel.isEditingDisplayName
-        ) {
-            TextField(
-                NSLocalizedString("profile.displayName", comment: ""),
-                text: $viewModel.editedDisplayName
-            )
-            Button(NSLocalizedString("common.cancel", comment: ""), role: .cancel) {}
-            Button(NSLocalizedString("common.save", comment: "")) {
-                Task { await saveDisplayName() }
-            }
-        }
         .confirmationDialog(
             NSLocalizedString("imagePicker.add", comment: ""),
             isPresented: $showAvatarSourceSheet,
@@ -289,6 +258,14 @@ struct ProfileView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             Task { await refreshPushStatus() }
         }
+        .alert(
+            NSLocalizedString("common.error", comment: ""),
+            isPresented: $showError
+        ) {
+            Button(NSLocalizedString("common.ok", comment: ""), role: .cancel) {}
+        } message: {
+            Text(NSLocalizedString("error.serverError", comment: ""))
+        }
     }
 
     // MARK: - Hero Identity Section
@@ -340,10 +317,10 @@ struct ProfileView: View {
                     .disabled(isUploadingAvatar)
                 }
 
-                // Display name (tappable)
-                Button {
-                    viewModel.editedDisplayName = viewModel.displayName
-                    viewModel.isEditingDisplayName = true
+                // Display name (tappable → edit profile)
+                NavigationLink {
+                    ProfileEditView(viewModel: viewModel)
+                        .environment(authManager)
                 } label: {
                     Text(viewModel.displayName.isEmpty ? viewModel.email : viewModel.displayName)
                         .font(OffriiTypography.title)
@@ -387,7 +364,7 @@ struct ProfileView: View {
                     .foregroundColor(OffriiTheme.textSecondary)
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 12))
-                    .foregroundColor(OffriiTheme.success)
+                    .foregroundColor(OffriiTheme.primary)
             }
         } else {
             Button {
@@ -554,24 +531,15 @@ struct ProfileView: View {
 
     // MARK: - Display Name
 
-    private func saveDisplayName() async {
-        let trimmed = viewModel.editedDisplayName.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
-        viewModel.isSavingDisplayName = true
-        do {
-            try await viewModel.updateDisplayName(trimmed)
-            try? await authManager.loadCurrentUser()
-        } catch {}
-        viewModel.isSavingDisplayName = false
-    }
-
     // MARK: - Email Verification
 
     private func resendVerification() async {
         isResendingVerification = true
         do {
             try await UserService.shared.resendVerification()
-        } catch {}
+        } catch {
+            showError = true
+        }
         isResendingVerification = false
     }
 
@@ -622,8 +590,7 @@ struct ProfileView: View {
         do {
             let url = try await APIClient.shared.uploadImage(data, type: "avatar")
             let body = UpdateProfileBody(
-                displayName: nil, username: nil, avatarUrl: .some(url),
-                reminderFreq: nil, reminderTime: nil, timezone: nil, locale: nil
+                displayName: nil, username: nil, avatarUrl: .some(url)
             )
             _ = try await APIClient.shared.request(.updateProfile(body)) as UserProfileResponse
             viewModel.avatarUrlString = url
@@ -639,14 +606,15 @@ struct ProfileView: View {
         isUploadingAvatar = true
         do {
             let body = UpdateProfileBody(
-                displayName: nil, username: nil, avatarUrl: .some(nil),
-                reminderFreq: nil, reminderTime: nil, timezone: nil, locale: nil
+                displayName: nil, username: nil, avatarUrl: .some(nil)
             )
             _ = try await APIClient.shared.request(.updateProfile(body)) as UserProfileResponse
             viewModel.avatarUrlString = nil
             selectedAvatarImage = nil
             try? await authManager.loadCurrentUser()
-        } catch {}
+        } catch {
+            showError = true
+        }
         isUploadingAvatar = false
     }
 
@@ -660,5 +628,22 @@ struct ProfileView: View {
                 UIApplication.shared.registerForRemoteNotifications()
             }
         }
+    }
+}
+
+// MARK: - Appearance Picker
+
+struct AppearancePicker: View {
+    @AppStorage("appearanceMode") private var mode: String = "system"
+
+    var body: some View {
+        Picker("", selection: $mode) {
+            Text(NSLocalizedString("profile.appearance.system", comment: "")).tag("system")
+            Text(NSLocalizedString("profile.appearance.light", comment: "")).tag("light")
+            Text(NSLocalizedString("profile.appearance.dark", comment: "")).tag("dark")
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, OffriiTheme.spacingBase)
+        .padding(.vertical, OffriiTheme.spacingSM)
     }
 }

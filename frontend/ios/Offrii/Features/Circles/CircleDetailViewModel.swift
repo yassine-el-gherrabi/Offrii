@@ -56,7 +56,7 @@ final class CircleDetailViewModel {
     func loadCategories() async {
         do {
             categories = try await CategoryService.shared.listCategories()
-        } catch {}
+        } catch { /* Best-effort refresh */ }
     }
 
     func loadDetail(circleId: UUID) async {
@@ -132,6 +132,16 @@ final class CircleDetailViewModel {
             await loadDetail(circleId: circleId)
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    func deleteCircle(circleId: UUID) async -> Bool {
+        do {
+            try await CircleService.shared.deleteCircle(id: circleId)
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
         }
     }
 }

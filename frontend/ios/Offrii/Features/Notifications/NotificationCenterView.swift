@@ -55,20 +55,10 @@ struct NotificationCenterView: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    if !notifications.isEmpty {
-                        Button {
-                            Task { await markAllRead() }
-                        } label: {
-                            Image(systemName: "envelope.open")
-                                .font(.system(size: 16))
-                                .foregroundColor(OffriiTheme.primary)
-                        }
-                    }
-                }
             }
             .task {
                 await loadNotifications()
+                await markAllRead()
             }
         }
     }
@@ -144,7 +134,7 @@ struct NotificationCenterView: View {
             notifications = response.data
             hasMore = response.data.count == 20
             page = 1
-        } catch {}
+        } catch { /* Best-effort refresh */ }
         isLoading = false
     }
 
@@ -155,14 +145,14 @@ struct NotificationCenterView: View {
             notifications.append(contentsOf: response.data)
             hasMore = response.data.count == 20
             page = nextPage
-        } catch {}
+        } catch { /* Best-effort refresh */ }
     }
 
     private func deleteNotification(_ notif: AppNotification) async {
         do {
             try await NotificationCenterService.shared.delete(id: notif.id)
             notifications.removeAll { $0.id == notif.id }
-        } catch {}
+        } catch { /* Non-critical: notification stays visible */ }
     }
 
     private func markAllRead() async {
@@ -177,6 +167,7 @@ struct NotificationCenterView: View {
                 )
             }
             OffriiHaptics.success()
-        } catch {}
+            NotificationCenter.default.post(name: .notificationsRead, object: nil)
+        } catch { /* Non-critical: badges refresh on next open */ }
     }
 }

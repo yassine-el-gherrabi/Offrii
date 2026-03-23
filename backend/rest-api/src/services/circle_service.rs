@@ -13,6 +13,7 @@ use crate::dto::circles::{
 };
 use crate::dto::pagination::PaginatedResponse;
 use crate::errors::AppError;
+use crate::models::circle::CircleMemberRole;
 use crate::repositories::{circle_event_repo, circle_invite_repo, circle_member_repo};
 use crate::traits::{self, NotificationRequest};
 
@@ -106,6 +107,11 @@ impl PgCircleService {
                 .arg(&ver_key)
                 .query_async(&mut conn)
                 .await;
+            let _: Result<(), _> = redis::cmd("EXPIRE")
+                .arg(&ver_key)
+                .arg(172_800)
+                .query_async(&mut conn)
+                .await;
         });
     }
 
@@ -119,6 +125,11 @@ impl PgCircleService {
             };
             let _: Result<i64, _> = redis::cmd("INCR")
                 .arg(&ver_key)
+                .query_async(&mut conn)
+                .await;
+            let _: Result<(), _> = redis::cmd("EXPIRE")
+                .arg(&ver_key)
+                .arg(172_800)
                 .query_async(&mut conn)
                 .await;
         });
@@ -517,7 +528,6 @@ impl PgCircleService {
                     id: item.id,
                     name: item.name,
                     description: item.description,
-                    url: item.url,
                     estimated_price: item.estimated_price,
                     priority: item.priority,
                     category_id: item.category_id,
@@ -562,6 +572,8 @@ impl traits::CircleService for PgCircleService {
             .await
             .map_err(AppError::Internal)?;
 
+        metrics::counter!("offrii_circles_created_total").increment(1);
+
         Ok(CircleResponse {
             id: circle.id,
             name: circle.name,
@@ -580,14 +592,20 @@ impl traits::CircleService for PgCircleService {
     }
 
     #[tracing::instrument(skip(self))]
-    async fn list_circles(&self, user_id: Uuid) -> Result<Vec<CircleResponse>, AppError> {
+    async fn list_circles(
+        &self,
+        user_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<CircleResponse>, i64), AppError> {
         let rows = self
             .circle_repo
             .list_by_member(user_id)
             .await
             .map_err(AppError::Internal)?;
 
-        let responses = rows
+        let total = rows.len() as i64;
+        let responses: Vec<CircleResponse> = rows
             .into_iter()
             .map(|row| {
                 let name = if row.circle.is_direct {
@@ -638,7 +656,14 @@ impl traits::CircleService for PgCircleService {
             })
             .collect();
 
-        Ok(responses)
+        let page = responses
+            .iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .cloned()
+            .collect();
+
+        Ok((page, total))
     }
 
     #[tracing::instrument(skip(self))]
@@ -847,7 +872,7 @@ impl traits::CircleService for PgCircleService {
             &mut *tx,
             circle.id,
             other_user_id,
-            "member",
+            CircleMemberRole::Member,
         )
         .await
         .map_err(AppError::Internal)?;
@@ -969,9 +994,14 @@ impl traits::CircleService for PgCircleService {
             return Err(AppError::Gone("invite is no longer valid".into()));
         }
 
-        circle_member_repo::add_member(&mut *tx, invite.circle_id, user_id, "member")
-            .await
-            .map_err(AppError::Internal)?;
+        circle_member_repo::add_member(
+            &mut *tx,
+            invite.circle_id,
+            user_id,
+            CircleMemberRole::Member,
+        )
+        .await
+        .map_err(AppError::Internal)?;
 
         circle_event_repo::insert(
             &mut *tx,
@@ -1090,7 +1120,9 @@ impl traits::CircleService for PgCircleService {
         &self,
         circle_id: Uuid,
         user_id: Uuid,
-    ) -> Result<Vec<InviteResponse>, AppError> {
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<InviteResponse>, i64), AppError> {
         self.require_membership(circle_id, user_id).await?;
 
         let invites = self
@@ -1123,9 +1155,16 @@ impl traits::CircleService for PgCircleService {
                     created_at: inv.created_at,
                 }
             })
+            .collect::<Vec<_>>();
+
+        let total = responses.len() as i64;
+        let page = responses
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
             .collect();
 
-        Ok(responses)
+        Ok((page, total))
     }
 
     #[tracing::instrument(skip(self))]
@@ -1292,11 +1331,20 @@ impl traits::CircleService for PgCircleService {
         &self,
         circle_id: Uuid,
         user_id: Uuid,
-    ) -> Result<Vec<CircleItemResponse>, AppError> {
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<CircleItemResponse>, i64), AppError> {
         self.require_membership(circle_id, user_id).await?;
 
         // All circles (direct + group) use share rules with backward-compat fallback
-        self.list_circle_items_via_rules(circle_id, user_id).await
+        let all = self.list_circle_items_via_rules(circle_id, user_id).await?;
+        let total = all.len() as i64;
+        let page = all
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect();
+        Ok((page, total))
     }
 
     #[tracing::instrument(skip(self))]
@@ -1306,81 +1354,14 @@ impl traits::CircleService for PgCircleService {
         item_id: Uuid,
         user_id: Uuid,
     ) -> Result<CircleItemResponse, AppError> {
+        // Use the same rule-based resolution as list_circle_items to find the item
         self.require_membership(circle_id, user_id).await?;
-
-        let circle_item = self
-            .circle_item_repo
-            .find(circle_id, item_id)
-            .await
-            .map_err(AppError::Internal)?
+        let all_items = self.list_circle_items_via_rules(circle_id, user_id).await?;
+        let item_response = all_items
+            .into_iter()
+            .find(|i| i.id == item_id)
             .ok_or_else(|| AppError::NotFound("item not shared in this circle".into()))?;
-
-        let item = self
-            .item_repo
-            .find_by_id_any_user(item_id)
-            .await
-            .map_err(AppError::Internal)?
-            .ok_or_else(|| AppError::NotFound("item not found".into()))?;
-
-        let is_claimed = item.claimed_by.is_some();
-
-        // Anti-spoiler: item owner can't see who claimed their item
-        let claimed_by = if user_id == item.user_id {
-            None
-        } else if let Some(cid) = item.claimed_by {
-            let claimer_map = self.user_lookup(&[cid]).await?;
-            claimer_map
-                .get(&cid)
-                .map(|(username, display_name)| ClaimedByInfo {
-                    user_id: cid,
-                    username: username.clone(),
-                    display_name: display_name.clone(),
-                })
-        } else {
-            None
-        };
-
-        // Fetch category icon
-        let category_icon = if let Some(cid) = item.category_id {
-            sqlx::query_scalar::<_, String>("SELECT icon FROM categories WHERE id = $1")
-                .bind(cid)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-
-        let owner = self
-            .user_repo
-            .find_by_id(circle_item.shared_by)
-            .await
-            .ok()
-            .flatten();
-
-        Ok(CircleItemResponse {
-            id: item.id,
-            name: item.name,
-            description: item.description,
-            url: item.url,
-            estimated_price: item.estimated_price,
-            priority: item.priority,
-            category_id: item.category_id,
-            category_icon,
-            status: item.status,
-            is_claimed,
-            claimed_by,
-            image_url: item.image_url,
-            links: item.links,
-            og_image_url: item.og_image_url,
-            og_title: item.og_title,
-            og_site_name: item.og_site_name,
-            shared_at: circle_item.shared_at,
-            shared_by: circle_item.shared_by,
-            shared_by_name: owner.as_ref().and_then(|u| u.display_name.clone()),
-            shared_by_avatar_url: owner.and_then(|u| u.avatar_url),
-        })
+        Ok(item_response)
     }
 
     #[tracing::instrument(skip(self))]
@@ -1483,7 +1464,7 @@ impl traits::CircleService for PgCircleService {
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
 
-        circle_member_repo::add_member(&mut *tx, circle_id, user_id, "member")
+        circle_member_repo::add_member(&mut *tx, circle_id, user_id, CircleMemberRole::Member)
             .await
             .map_err(AppError::Internal)?;
 
@@ -1965,7 +1946,12 @@ impl traits::CircleService for PgCircleService {
     }
 
     #[tracing::instrument(skip(self))]
-    async fn list_reservations(&self, user_id: Uuid) -> Result<Vec<ReservationResponse>, AppError> {
+    async fn list_reservations(
+        &self,
+        user_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<ReservationResponse>, i64), AppError> {
         let rows = sqlx::query_as::<
             _,
             (
@@ -1973,7 +1959,7 @@ impl traits::CircleService for PgCircleService {
                 String,
                 Option<String>,
                 Option<rust_decimal::Decimal>,
-                String,
+                crate::models::item::ItemStatus,
                 String,
                 Option<String>,
                 Uuid,
@@ -2029,8 +2015,23 @@ impl traits::CircleService for PgCircleService {
                     }
                 },
             )
+            .collect::<Vec<_>>();
+
+        let total = reservations.len() as i64;
+        let page = reservations
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
             .collect();
 
-        Ok(reservations)
+        Ok((page, total))
+    }
+
+    async fn unshare_all_for_user(&self, circle_id: Uuid, user_id: Uuid) -> Result<(), AppError> {
+        self.circle_item_repo
+            .delete_by_circle_and_user(circle_id, user_id)
+            .await
+            .map_err(AppError::Internal)?;
+        Ok(())
     }
 }

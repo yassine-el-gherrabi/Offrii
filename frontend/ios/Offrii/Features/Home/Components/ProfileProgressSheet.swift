@@ -1,6 +1,6 @@
 // swiftlint:disable file_length
 import SwiftUI
-import UserNotifications
+@preconcurrency import UserNotifications
 
 // MARK: - ProfileProgressSheet
 
@@ -30,6 +30,7 @@ struct ProfileProgressSheet: View {
     @State private var showEmailSentConfirmation = false
     @State private var emailCooldown = false
     @State private var emailCooldownSeconds = 0
+    @State private var showError = false
 
     private var groupedSteps: [(ProfileProgressStep.StepGroup, [ProfileProgressStep])] {
         var groups: [(ProfileProgressStep.StepGroup, [ProfileProgressStep])] = []
@@ -235,6 +236,14 @@ struct ProfileProgressSheet: View {
         } message: {
             Text(NSLocalizedString("progress.emailSent.message", comment: ""))
         }
+        .alert(
+            NSLocalizedString("common.error", comment: ""),
+            isPresented: $showError
+        ) {
+            Button(NSLocalizedString("common.ok", comment: ""), role: .cancel) {}
+        } message: {
+            Text(NSLocalizedString("error.serverError", comment: ""))
+        }
     }
 
     // MARK: - Username ViewModel (for inline editing)
@@ -350,7 +359,9 @@ struct ProfileProgressSheet: View {
                 if case .tooManyRequests = error {
                     startEmailCooldown(seconds: 60)
                 }
-            } catch {}
+            } catch {
+                showError = true
+            }
         }
     }
 
@@ -377,14 +388,15 @@ struct ProfileProgressSheet: View {
         guard !trimmed.isEmpty else { return }
         do {
             let body = UpdateProfileBody(
-                displayName: trimmed, username: nil, avatarUrl: nil,
-                reminderFreq: nil, reminderTime: nil, timezone: nil, locale: nil
+                displayName: trimmed, username: nil, avatarUrl: nil
             )
             _ = try await APIClient.shared.request(.updateProfile(body)) as UserProfileResponse
             try? await authManager.loadCurrentUser()
             refreshProgress()
             OffriiHaptics.success()
-        } catch {}
+        } catch {
+            showError = true
+        }
     }
 
     // MARK: - Email Cooldown
@@ -416,8 +428,7 @@ struct ProfileProgressSheet: View {
         do {
             let url = try await APIClient.shared.uploadImage(data, type: "avatar")
             let body = UpdateProfileBody(
-                displayName: nil, username: nil, avatarUrl: .some(url),
-                reminderFreq: nil, reminderTime: nil, timezone: nil, locale: nil
+                displayName: nil, username: nil, avatarUrl: .some(url)
             )
             _ = try await APIClient.shared.request(.updateProfile(body)) as UserProfileResponse
             try? await authManager.loadCurrentUser()

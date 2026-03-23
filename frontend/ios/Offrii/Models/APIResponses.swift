@@ -22,21 +22,15 @@ struct UserProfileResponse: Codable {
     let username: String
     let displayName: String?
     let avatarUrl: String?
-    let reminderFreq: String?
-    let reminderTime: String?
-    let timezone: String?
-    let locale: String?
     let emailVerified: Bool?
     let usernameCustomized: Bool?
     let createdAt: Date
     let updatedAt: Date?
 
     enum CodingKeys: String, CodingKey {
-        case id, email, username, timezone, locale
+        case id, email, username
         case displayName = "display_name"
         case avatarUrl = "avatar_url"
-        case reminderFreq = "reminder_freq"
-        case reminderTime = "reminder_time"
         case emailVerified = "email_verified"
         case usernameCustomized = "username_customized"
         case createdAt = "created_at"
@@ -47,10 +41,6 @@ struct UserProfileResponse: Codable {
         User(
             id: id, email: email, username: username,
             displayName: displayName, avatarUrl: avatarUrl,
-            reminderFreq: reminderFreq ?? "never",
-            reminderTime: reminderTime ?? "09:00",
-            timezone: timezone ?? TimeZone.current.identifier,
-            locale: locale ?? Locale.current.language.languageCode?.identifier ?? "fr",
             emailVerified: emailVerified,
             usernameCustomized: usernameCustomized,
             createdAt: createdAt, updatedAt: updatedAt ?? createdAt
@@ -105,7 +95,7 @@ struct CategoryResponse: Codable, Equatable, CategoryChipItem {
     var chipColor: Color { CategoryStyle(icon: icon).chipColor }
 }
 
-struct ShareLinkResponse: Codable, Identifiable {
+struct ShareLinkResponse: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let token: String
     let url: String?
@@ -140,9 +130,94 @@ struct SharedViewResponse: Codable {
 }
 
 struct UserDataExport: Codable {
-    let user: UserProfileResponse
-    let items: [Item]
+    let profile: UserProfileResponse
+    let items: [ExportItem]
     let categories: [CategoryResponse]
+    let circles: [ExportCircle]
+    let friends: [ExportFriend]
+    let communityWishes: [ExportWish]
+    let wishMessages: [ExportMessage]
+    let exportedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case profile, items, categories, circles, friends
+        case communityWishes = "community_wishes"
+        case wishMessages = "wish_messages"
+        case exportedAt = "exported_at"
+    }
+}
+
+struct ExportItem: Codable {
+    let id: UUID
+    let name: String
+    let description: String?
+    let estimatedPrice: String?
+    let priority: Int
+    let categoryId: UUID?
+    let status: String
+    let isPrivate: Bool
+    let imageUrl: String?
+    let links: [String]?
+    let createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, priority, status, links
+        case estimatedPrice = "estimated_price"
+        case categoryId = "category_id"
+        case isPrivate = "is_private"
+        case imageUrl = "image_url"
+        case createdAt = "created_at"
+    }
+}
+
+struct ExportCircle: Codable {
+    let id: UUID
+    let name: String?
+    let isDirect: Bool
+    let memberCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case isDirect = "is_direct"
+        case memberCount = "member_count"
+    }
+}
+
+struct ExportFriend: Codable {
+    let userId: UUID
+    let username: String
+    let displayName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case username
+        case userId = "user_id"
+        case displayName = "display_name"
+    }
+}
+
+struct ExportWish: Codable {
+    let id: UUID
+    let title: String
+    let description: String?
+    let category: String
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, description, category, status
+    }
+}
+
+struct ExportMessage: Codable {
+    let id: UUID
+    let wishId: UUID
+    let body: String
+    let createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id, body
+        case wishId = "wish_id"
+        case createdAt = "created_at"
+    }
 }
 
 struct APIErrorResponse: Codable {

@@ -36,9 +36,14 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
     hash::hash_password("timing-safe-dummy").expect("failed to generate dummy hash")
 });
 
-fn generate_token_pair(jwt: &JwtKeys, user_id: Uuid, token_version: i32) -> Result<TokenPair> {
-    let access_token = jwt.generate_access_token(user_id, token_version)?;
-    let refresh_token = jwt.generate_refresh_token(user_id, token_version)?;
+fn generate_token_pair(
+    jwt: &JwtKeys,
+    user_id: Uuid,
+    token_version: i32,
+    is_admin: bool,
+) -> Result<TokenPair> {
+    let access_token = jwt.generate_access_token(user_id, token_version, is_admin)?;
+    let refresh_token = jwt.generate_refresh_token(user_id, token_version, is_admin)?;
     Ok(TokenPair {
         access_token,
         refresh_token,
@@ -94,6 +99,17 @@ impl PgAuthService {
             oauth_verifier,
         }
     }
+
+    async fn log_connection(&self, user_id: Uuid, ip: &str, user_agent: &str) {
+        let _ = sqlx::query(
+            "INSERT INTO connection_logs (user_id, ip, user_agent) VALUES ($1, $2, $3)",
+        )
+        .bind(user_id)
+        .bind(ip)
+        .bind(user_agent)
+        .execute(&self.pool)
+        .await;
+    }
 }
 
 #[async_trait]
@@ -105,6 +121,8 @@ impl traits::AuthService for PgAuthService {
         password: &str,
         display_name: Option<&str>,
         requested_username: Option<&str>,
+        ip: &str,
+        user_agent: &str,
     ) -> Result<AuthResponse, AppError> {
         let email = email.trim().to_lowercase();
 
@@ -195,7 +213,7 @@ impl traits::AuthService for PgAuthService {
                     }
                 })?;
 
-        let tokens = generate_token_pair(&self.jwt, user.id, user.token_version)
+        let tokens = generate_token_pair(&self.jwt, user.id, user.token_version, user.is_admin)
             .map_err(AppError::Internal)?;
         let refresh_hash = sha256_hex(&tokens.refresh_token);
 
@@ -229,6 +247,10 @@ impl traits::AuthService for PgAuthService {
             }
         });
 
+        self.log_connection(user.id, ip, user_agent).await;
+
+        metrics::counter!("offrii_signups_total").increment(1);
+
         Ok(AuthResponse {
             tokens,
             user: UserResponse::from(&user),
@@ -237,10 +259,36 @@ impl traits::AuthService for PgAuthService {
     }
 
     #[tracing::instrument(skip(self, password))]
-    async fn login(&self, identifier: &str, password: &str) -> Result<AuthResponse, AppError> {
+    async fn login(
+        &self,
+        identifier: &str,
+        password: &str,
+        ip: &str,
+        user_agent: &str,
+    ) -> Result<AuthResponse, AppError> {
         let identifier = identifier.trim().to_lowercase();
         let invalid_credentials =
             || AppError::Unauthorized("invalid email/username or password".into());
+
+        // Rate limit: max 10 attempts per identifier per 5 minutes
+        let rate_key = format!("login:attempts:{identifier}");
+        if let Ok(mut conn) = self.redis.get_multiplexed_async_connection().await {
+            let attempts: i64 = redis::cmd("INCR")
+                .arg(&rate_key)
+                .query_async(&mut conn)
+                .await
+                .unwrap_or(1);
+            if attempts == 1 {
+                let _: Result<(), _> = redis::cmd("EXPIRE")
+                    .arg(&rate_key)
+                    .arg(300) // 5 minutes
+                    .query_async(&mut conn)
+                    .await;
+            }
+            if attempts > 10 {
+                return Err(AppError::BadRequest("too_many_attempts".into()));
+            }
+        }
 
         // Try email first, then username
         let user: Option<User> = if identifier.contains('@') {
@@ -284,7 +332,7 @@ impl traits::AuthService for PgAuthService {
             _ => return Err(invalid_credentials()),
         };
 
-        let tokens = generate_token_pair(&self.jwt, user.id, user.token_version)
+        let tokens = generate_token_pair(&self.jwt, user.id, user.token_version, user.is_admin)
             .map_err(AppError::Internal)?;
         let refresh_hash = sha256_hex(&tokens.refresh_token);
 
@@ -298,6 +346,10 @@ impl traits::AuthService for PgAuthService {
             .revoke_excess_for_user(user.id, MAX_REFRESH_TOKENS_PER_USER)
             .await
             .map_err(AppError::Internal)?;
+
+        self.log_connection(user.id, ip, user_agent).await;
+
+        metrics::counter!("offrii_logins_total").increment(1);
 
         Ok(AuthResponse {
             tokens,
@@ -349,7 +401,7 @@ impl traits::AuthService for PgAuthService {
             ));
         }
 
-        let tokens = generate_token_pair(&self.jwt, user_id, user.token_version)
+        let tokens = generate_token_pair(&self.jwt, user_id, user.token_version, user.is_admin)
             .map_err(AppError::Internal)?;
         let new_hash = sha256_hex(&tokens.refresh_token);
 
@@ -406,7 +458,7 @@ impl traits::AuthService for PgAuthService {
         user_id: Uuid,
         current_password: &str,
         new_password: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<AuthResponse, AppError> {
         // 1. Fetch user
         let user = self
             .user_repo
@@ -434,7 +486,7 @@ impl traits::AuthService for PgAuthService {
                 .map_err(AppError::Internal)?;
 
         if !valid {
-            return Err(AppError::Unauthorized("invalid current password".into()));
+            return Err(AppError::BadRequest("wrong_current_password".into()));
         }
 
         // 3. Enforce password policy on new password
@@ -471,7 +523,30 @@ impl traits::AuthService for PgAuthService {
         // 5. Invalidate all tokens (force re-login everywhere)
         self.invalidate_all_tokens(user_id).await?;
 
-        // 6. Notify user (fire-and-forget)
+        // 6. Issue new tokens for the current session (so user stays logged in)
+        let updated_user = self
+            .user_repo
+            .find_by_id(user_id)
+            .await
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+
+        let tokens = generate_token_pair(
+            &self.jwt,
+            user_id,
+            updated_user.token_version,
+            updated_user.is_admin,
+        )
+        .map_err(AppError::Internal)?;
+
+        // Store new refresh token
+        let refresh_hash = sha256_hex(&tokens.refresh_token);
+        self.refresh_token_repo
+            .insert(user_id, &refresh_hash, refresh_expires_at())
+            .await
+            .map_err(AppError::Internal)?;
+
+        // 7. Notify user (fire-and-forget)
         let email_svc = self.email_service.clone();
         let to = user.email.clone();
         tokio::spawn(async move {
@@ -480,7 +555,11 @@ impl traits::AuthService for PgAuthService {
             }
         });
 
-        Ok(())
+        Ok(AuthResponse {
+            tokens,
+            user: UserResponse::from(&updated_user),
+            is_new_user: false,
+        })
     }
 
     #[tracing::instrument(skip(self))]
@@ -784,6 +863,8 @@ impl traits::AuthService for PgAuthService {
         provider: &str,
         id_token: &str,
         display_name: Option<&str>,
+        ip: &str,
+        user_agent: &str,
     ) -> Result<AuthResponse, AppError> {
         // 1. Verify the token according to provider
         let claims = match provider {
@@ -892,7 +973,7 @@ impl traits::AuthService for PgAuthService {
         };
 
         // 5. Generate token pair + store refresh token
-        let tokens = generate_token_pair(&self.jwt, user.id, user.token_version)
+        let tokens = generate_token_pair(&self.jwt, user.id, user.token_version, user.is_admin)
             .map_err(AppError::Internal)?;
         let refresh_hash = sha256_hex(&tokens.refresh_token);
 
@@ -905,6 +986,8 @@ impl traits::AuthService for PgAuthService {
             .revoke_excess_for_user(user.id, MAX_REFRESH_TOKENS_PER_USER)
             .await
             .map_err(AppError::Internal)?;
+
+        self.log_connection(user.id, ip, user_agent).await;
 
         Ok(AuthResponse {
             tokens,
@@ -1052,6 +1135,178 @@ impl traits::AuthService for PgAuthService {
                 tracing::error!("failed to send verification email: {e}");
             }
         });
+
+        Ok(())
+    }
+
+    async fn request_email_change(&self, user_id: Uuid, new_email: &str) -> Result<(), AppError> {
+        let new_email = new_email.trim().to_lowercase();
+
+        // Fetch current user
+        let user = self
+            .user_repo
+            .find_by_id(user_id)
+            .await
+            .map_err(AppError::Internal)?
+            .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+
+        // Reject if same as current
+        if new_email == user.email {
+            return Err(AppError::BadRequest(
+                "new email is the same as current".into(),
+            ));
+        }
+
+        // Check uniqueness
+        if let Some(_existing) = self
+            .user_repo
+            .find_by_email(&new_email)
+            .await
+            .map_err(AppError::Internal)?
+        {
+            return Err(AppError::Conflict("email already in use".into()));
+        }
+
+        // Rate limit: check for recent token (< 5 min)
+        let recent = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM email_change_tokens \
+             WHERE user_id = $1 AND created_at > NOW() - INTERVAL '5 minutes'",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        if recent > 0 {
+            return Err(AppError::TooManyRequests(
+                "please wait before requesting another email change".into(),
+            ));
+        }
+
+        // Delete any existing tokens for this user
+        sqlx::query("DELETE FROM email_change_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        // Generate and insert new token
+        let token = generate_verification_token();
+        sqlx::query(
+            "INSERT INTO email_change_tokens (user_id, new_email, token) VALUES ($1, $2, $3)",
+        )
+        .bind(user_id)
+        .bind(&new_email)
+        .bind(&token)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        // Fire-and-forget: send verification to new email
+        let email_svc = self.email_service.clone();
+        let to = new_email.clone();
+        let token_clone = token.clone();
+        tokio::spawn(async move {
+            if let Err(e) = email_svc
+                .send_email_change_verification(&to, &token_clone)
+                .await
+            {
+                tracing::error!("failed to send email change verification: {e}");
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn confirm_email_change(&self, token: &str) -> Result<(), AppError> {
+        // Look up token
+        let row = sqlx::query_as::<_, (Uuid, String, chrono::DateTime<chrono::Utc>)>(
+            "SELECT user_id, new_email, expires_at FROM email_change_tokens WHERE token = $1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?;
+
+        let (user_id, new_email, expires_at) = match row {
+            Some(r) => r,
+            None => return Err(AppError::BadRequest("invalid or expired token".into())),
+        };
+
+        // Check expiry
+        if chrono::Utc::now() > expires_at {
+            sqlx::query("DELETE FROM email_change_tokens WHERE token = $1")
+                .bind(token)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(e.into()))?;
+            return Err(AppError::BadRequest("invalid or expired token".into()));
+        }
+
+        // Get old email for notification
+        let old_email = self
+            .user_repo
+            .find_by_id(user_id)
+            .await
+            .map_err(AppError::Internal)?
+            .map(|u| u.email)
+            .unwrap_or_default();
+
+        // Transaction: update email + delete token + cleanup verification tokens
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        let result = sqlx::query(
+            "UPDATE users SET email = $1, email_verified = true, updated_at = NOW() WHERE id = $2",
+        )
+        .bind(&new_email)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(e) = result {
+            let err = anyhow::Error::from(e);
+            if is_unique_violation(&err) {
+                return Err(AppError::Conflict("email already in use".into()));
+            }
+            return Err(AppError::Internal(err));
+        }
+
+        sqlx::query("DELETE FROM email_change_tokens WHERE token = $1")
+            .bind(token)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        sqlx::query("DELETE FROM email_verification_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
+
+        // Invalidate all sessions
+        self.invalidate_all_tokens(user_id).await?;
+
+        // Fire-and-forget: notify old email
+        if !old_email.is_empty() {
+            let email_svc = self.email_service.clone();
+            let new_email_clone = new_email.clone();
+            tokio::spawn(async move {
+                if let Err(e) = email_svc
+                    .send_email_changed_notification(&old_email, &new_email_clone)
+                    .await
+                {
+                    tracing::error!("failed to send email changed notification: {e}");
+                }
+            });
+        }
 
         Ok(())
     }

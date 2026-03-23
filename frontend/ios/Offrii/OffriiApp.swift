@@ -1,5 +1,5 @@
 import SwiftUI
-import UserNotifications
+@preconcurrency import UserNotifications
 
 @main
 struct OffriiApp: App {
@@ -7,6 +7,15 @@ struct OffriiApp: App {
     @State private var authManager = AuthManager()
     @State private var router = AppRouter()
     @State private var tipManager = OnboardingTipManager()
+    @AppStorage("appearanceMode") private var appearanceMode: String = "system"
+
+    private var colorScheme: ColorScheme? {
+        switch appearanceMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -48,6 +57,7 @@ struct OffriiApp: App {
             .animation(OffriiAnimation.modal, value: router.currentScreen)
             .environment(authManager)
             .environment(router)
+            .preferredColorScheme(colorScheme)
             .onAppear {
                 appDelegate.router = router
             }
@@ -66,6 +76,7 @@ struct MainTabView: View {
     @State private var joinResult: String?
     @State private var joinError: String?
     @State private var circlesPath = NavigationPath()
+    @State private var unreadNotifCount: Int = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -93,11 +104,14 @@ struct MainTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            TabBarView(selectedTab: $selectedTab, onCreateTap: {
+            TabBarView(selectedTab: $selectedTab, unreadCount: unreadNotifCount, onCreateTap: {
                 showCreateSheet = true
             })
         }
         .ignoresSafeArea(.keyboard)
+        .onReceive(NotificationCenter.default.publisher(for: .notificationsRead)) { _ in
+            unreadNotifCount = 0
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             Task {
                 let center = UNUserNotificationCenter.current()
@@ -111,6 +125,8 @@ struct MainTabView: View {
                 await AppDelegate.refreshBadgeCount()
                 // Refresh current user (picks up email verification, etc.)
                 try? await authManager.loadCurrentUser()
+                // Refresh notification badge
+                unreadNotifCount = (try? await NotificationCenterService.shared.unreadCount()) ?? 0
             }
         }
         .task {
@@ -121,6 +137,7 @@ struct MainTabView: View {
                     UIApplication.shared.registerForRemoteNotifications()
                 }
             }
+            unreadNotifCount = (try? await NotificationCenterService.shared.unreadCount()) ?? 0
         }
         .sheet(isPresented: $showCreateSheet) {
             QuickCreateSheet()

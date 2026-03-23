@@ -129,12 +129,14 @@ async fn get_wish(
 async fn list_my_wishes(
     State(state): State<AppState>,
     auth_user: AuthUser,
-) -> Result<Json<Vec<MyWishResponse>>, AppError> {
-    let response = state
+    Query(q): Query<crate::dto::community_wishes::ListWishesQuery>,
+) -> Result<Json<PaginatedResponse<MyWishResponse>>, AppError> {
+    let (page, limit, offset) = normalize_pagination(q.page, q.limit);
+    let (data, total) = state
         .community_wishes
-        .list_my_wishes(auth_user.user_id)
+        .list_my_wishes(auth_user.user_id, limit, offset)
         .await?;
-    Ok(Json(response))
+    Ok(Json(PaginatedResponse::new(data, total, page, limit)))
 }
 
 #[utoipa::path(
@@ -150,12 +152,14 @@ async fn list_my_wishes(
 async fn list_my_offers(
     State(state): State<AppState>,
     auth_user: AuthUser,
-) -> Result<Json<Vec<WishResponse>>, AppError> {
-    let response = state
+    Query(q): Query<crate::dto::community_wishes::ListWishesQuery>,
+) -> Result<Json<PaginatedResponse<WishResponse>>, AppError> {
+    let (page, limit, offset) = normalize_pagination(q.page, q.limit);
+    let (data, total) = state
         .community_wishes
-        .list_my_offers(auth_user.user_id)
+        .list_my_offers(auth_user.user_id, limit, offset)
         .await?;
-    Ok(Json(response))
+    Ok(Json(PaginatedResponse::new(data, total, page, limit)))
 }
 
 #[utoipa::path(
@@ -170,34 +174,8 @@ async fn list_my_offers(
 async fn list_recent_fulfilled(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<WishResponse>>, AppError> {
-    let wishes: Vec<crate::models::CommunityWish> = sqlx::query_as(
-        "SELECT * FROM community_wishes \
-         WHERE status = 'fulfilled' \
-         ORDER BY fulfilled_at DESC NULLS LAST LIMIT 8",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(e.into()))?;
-
-    let responses = wishes
-        .into_iter()
-        .map(|w| WishResponse {
-            id: w.id,
-            display_name: None, // Public feed — names resolved by service layer
-            title: w.title,
-            description: w.description,
-            category: w.category,
-            status: w.status,
-            is_mine: false,
-            is_matched_by_me: false,
-            image_url: w.image_url,
-            links: w.links,
-            fulfilled_at: w.fulfilled_at,
-            created_at: w.created_at,
-        })
-        .collect();
-
-    Ok(Json(responses))
+    let response = state.community_wishes.list_recent_fulfilled().await?;
+    Ok(Json(response))
 }
 
 #[utoipa::path(

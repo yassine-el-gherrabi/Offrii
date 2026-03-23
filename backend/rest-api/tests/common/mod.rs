@@ -76,6 +76,9 @@ struct SpyEmailService {
     last_code: Arc<StdMutex<Option<String>>>,
     welcome_sent: Arc<StdMutex<Vec<String>>>,
     verification_sent: Arc<StdMutex<Vec<(String, String)>>>,
+    email_change_sent: Arc<StdMutex<Vec<(String, String)>>>,
+    email_changed_notified: Arc<StdMutex<Vec<(String, String)>>>,
+    inactivity_warnings_sent: Arc<StdMutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -117,6 +120,34 @@ impl EmailService for SpyEmailService {
     }
 
     async fn send_password_changed_email(&self, _to: &str) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn send_email_change_verification(&self, to: &str, token: &str) -> Result<(), AppError> {
+        self.email_change_sent
+            .lock()
+            .unwrap()
+            .push((to.to_string(), token.to_string()));
+        Ok(())
+    }
+
+    async fn send_email_changed_notification(
+        &self,
+        to: &str,
+        new_email: &str,
+    ) -> Result<(), AppError> {
+        self.email_changed_notified
+            .lock()
+            .unwrap()
+            .push((to.to_string(), new_email.to_string()));
+        Ok(())
+    }
+
+    async fn send_inactivity_warning(&self, to: &str) -> Result<(), AppError> {
+        self.inactivity_warnings_sent
+            .lock()
+            .unwrap()
+            .push(to.to_string());
         Ok(())
     }
 }
@@ -200,6 +231,9 @@ impl TestApp {
             last_code: last_reset_code.clone(),
             welcome_sent: welcome_sent.clone(),
             verification_sent: verification_sent.clone(),
+            email_change_sent: Arc::new(StdMutex::new(Vec::new())),
+            email_changed_notified: Arc::new(StdMutex::new(Vec::new())),
+            inactivity_warnings_sent: Arc::new(StdMutex::new(Vec::new())),
         });
 
         let oauth_verifier = Arc::new(OAuthVerifier::new(
@@ -288,11 +322,6 @@ impl TestApp {
             notification_repo.clone(),
         ));
 
-        let user_svc: Arc<dyn UserService> = Arc::new(PgUserService::new(
-            user_repo.clone(),
-            item_repo,
-            category_repo,
-        ));
         let push_token_svc: Arc<dyn PushTokenService> =
             Arc::new(PgPushTokenService::new(push_token_repo.clone()));
 
@@ -318,10 +347,20 @@ impl TestApp {
         let wish_message_svc: Arc<dyn WishMessageService> = Arc::new(PgWishMessageService::new(
             wish_repo,
             message_repo,
-            user_repo,
+            user_repo.clone(),
             push_token_repo,
             notification_svc,
             notification_repo.clone(),
+        ));
+
+        let user_svc: Arc<dyn UserService> = Arc::new(PgUserService::new(
+            user_repo,
+            item_repo,
+            category_repo,
+            circle_svc.clone(),
+            friend_svc.clone(),
+            community_wish_svc.clone(),
+            wish_message_svc.clone(),
         ));
 
         let redis_for_app = redis.clone();
@@ -348,6 +387,9 @@ impl TestApp {
                 rest_api::repositories::circle_share_rule_repo::PgCircleShareRuleRepo::new(
                     db.clone(),
                 ),
+            ),
+            circle_events: Arc::new(
+                rest_api::repositories::circle_event_repo::PgCircleEventRepo::new(db.clone()),
             ),
             app_base_url: "http://localhost:3000".to_string(),
         };
@@ -468,6 +510,7 @@ impl TestApp {
         let body = serde_json::json!({
             "email": email,
             "password": password,
+            "terms_accepted": true,
         });
         self.post_json("/auth/register", &body).await
     }
@@ -494,6 +537,7 @@ impl TestApp {
             "email": email,
             "password": password,
             "display_name": display_name,
+            "terms_accepted": true,
         });
         self.post_json("/auth/register", &body).await
     }
@@ -508,6 +552,7 @@ impl TestApp {
             "email": email,
             "password": password,
             "username": username,
+            "terms_accepted": true,
         });
         self.post_json("/auth/register", &body).await
     }

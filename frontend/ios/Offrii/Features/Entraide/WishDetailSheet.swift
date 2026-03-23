@@ -46,7 +46,12 @@ struct WishDetailSheet: View {
                     }
                     .transition(.opacity)
                 } else if viewModel.isLoading && wish == nil {
-                    ProgressView()
+                    VStack(spacing: OffriiTheme.spacingBase) {
+                        SkeletonRow(height: 120)
+                        SkeletonRow()
+                        SkeletonRow()
+                    }
+                    .padding(.top, OffriiTheme.spacingLG)
                 } else if let wish {
                     wishContent(wish)
                 }
@@ -63,7 +68,7 @@ struct WishDetailSheet: View {
             }
         }
         .sheet(isPresented: $showMessagesSheet) {
-            WishMessagesSheet(wishId: wishId)
+            WishMessagesSheet(wishId: wishId, readOnly: wish?.status == .fulfilled)
                 .presentationDetents([.large])
         }
         .sheet(isPresented: $showReportSheet, onDismiss: {
@@ -270,14 +275,28 @@ struct WishDetailSheet: View {
             visitorActions(wish)
             ownerMatchedActions(wish)
             donorMatchedActions(wish)
+            fulfilledActions(wish)
             ownerOpenActions(wish)
             reportAction(wish)
         }
     }
 
     @ViewBuilder
+    private func fulfilledActions(_ wish: WishDetail) -> some View {
+        if wish.status == .fulfilled && (isMine || isMatchedByMe) {
+            OffriiButton(NSLocalizedString("entraide.action.viewMessages", comment: ""), variant: .secondary) {
+                openMessages()
+            }
+        }
+    }
+
+    private var isUserEligible: Bool {
+        EntraideEligibility(user: authManager.currentUser).isEligible
+    }
+
+    @ViewBuilder
     private func visitorActions(_ wish: WishDetail) -> some View {
-        if wish.status == .open && !isMine && !(wish.hasReported ?? false) {
+        if wish.status == .open && !isMine && !(wish.hasReported ?? false) && isUserEligible {
             OffriiButton(
                 NSLocalizedString("entraide.offer.cta", comment: ""),
                 variant: .primary,
@@ -304,19 +323,9 @@ struct WishDetailSheet: View {
                 .font(OffriiTypography.caption)
                 .foregroundColor(OffriiTheme.textSecondary)
 
-            TextField(
-                NSLocalizedString("entraide.offer.messagePlaceholder", comment: ""),
-                text: $offerMessage,
-                axis: .vertical
-            )
-            .font(OffriiTypography.body)
-            .lineLimit(2...4)
-            .padding(OffriiTheme.spacingSM)
-            .background(OffriiTheme.surface)
-            .cornerRadius(OffriiTheme.cornerRadiusMD)
-            .overlay(
-                RoundedRectangle(cornerRadius: OffriiTheme.cornerRadiusMD)
-                    .stroke(OffriiTheme.border, lineWidth: 1)
+            LimitedTextEditor(
+                placeholder: NSLocalizedString("entraide.offer.messagePlaceholder", comment: ""),
+                text: $offerMessage
             )
 
             HStack(spacing: OffriiTheme.spacingSM) {
@@ -378,11 +387,11 @@ struct WishDetailSheet: View {
                 ))
             }
             HStack(spacing: OffriiTheme.spacingSM) {
-                OffriiButton(NSLocalizedString("entraide.action.reject", comment: ""), variant: .danger) {
-                    Task { _ = await viewModel.rejectOffer(id: wish.id) }
-                }
                 OffriiButton(NSLocalizedString("entraide.action.messages", comment: ""), variant: .secondary) {
                     openMessages()
+                }
+                OffriiButton(NSLocalizedString("entraide.action.reject", comment: ""), variant: .danger) {
+                    Task { _ = await viewModel.rejectOffer(id: wish.id) }
                 }
             }
         }
@@ -394,7 +403,7 @@ struct WishDetailSheet: View {
             OffriiButton(NSLocalizedString("entraide.action.messages", comment: ""), variant: .primary) {
                 openMessages()
             }
-            OffriiButton(NSLocalizedString("entraide.action.withdraw", comment: ""), variant: .ghost) {
+            OffriiButton(NSLocalizedString("entraide.action.withdraw", comment: ""), variant: .danger) {
                 showWithdrawConfirm = true
             }
             .alert(
@@ -469,7 +478,7 @@ struct WishDetailSheet: View {
 
     @ViewBuilder
     private func reportAction(_ wish: WishDetail) -> some View {
-        if !isMine && wish.status == .open {
+        if !isMine && wish.status == .open && isUserEligible {
             if wish.hasReported ?? false {
                 Label(NSLocalizedString("entraide.report.alreadyReported", comment: ""), systemImage: "checkmark.shield")
                     .font(OffriiTypography.footnote)
@@ -477,14 +486,9 @@ struct WishDetailSheet: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, OffriiTheme.spacingSM)
             } else {
-                Button {
+                OffriiButton(NSLocalizedString("entraide.report.title", comment: ""), variant: .ghost) {
                     openReport()
-                } label: {
-                    Label(NSLocalizedString("entraide.report.title", comment: ""), systemImage: "flag")
-                        .font(OffriiTypography.footnote)
-                        .foregroundColor(OffriiTheme.textMuted)
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.top, OffriiTheme.spacingSM)
             }
         }

@@ -1,1 +1,1 @@
-pub mod reminder_job;
+pub mod scheduler;

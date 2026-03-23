@@ -15,6 +15,7 @@ struct WishlistView: View {
     @State private var itemToDelete: Item?
     @State private var shareItemId: UUID?
     @State private var itemToMakePrivate: Item?
+    @State private var itemToMarkReceived: Item?
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: OffriiTheme.spacingSM),
@@ -127,7 +128,9 @@ struct WishlistView: View {
                 .environment(authManager)
                 .presentationDetents([.medium, .large])
         }
-        .sheet(isPresented: $showShareSheet) {
+        .sheet(isPresented: $showShareSheet, onDismiss: {
+            Task { await viewModel.loadItems() }
+        }) {
             WishlistShareSheet(
                 items: viewModel.items,
                 selectedItemIds: viewModel.selectedItemIds,
@@ -213,6 +216,30 @@ struct WishlistView: View {
         } message: {
             Text(NSLocalizedString("wishlist.privateWarning.message", comment: ""))
         }
+        .alert(
+            NSLocalizedString("wishlist.markReceived.title", comment: ""),
+            isPresented: Binding(
+                get: { itemToMarkReceived != nil },
+                set: { if !$0 { itemToMarkReceived = nil } }
+            )
+        ) {
+            Button(NSLocalizedString("wishlist.markReceived.confirm", comment: "")) {
+                if let item = itemToMarkReceived {
+                    Task { await viewModel.markPurchased(item) }
+                }
+                itemToMarkReceived = nil
+            }
+            Button(NSLocalizedString("common.cancel", comment: ""), role: .cancel) {
+                itemToMarkReceived = nil
+            }
+        } message: {
+            Text(NSLocalizedString(
+                itemToMarkReceived?.isClaimed == true
+                    ? "wishlist.markReceived.messageClaimed"
+                    : "wishlist.markReceived.message",
+                comment: ""
+            ))
+        }
         .task {
             await viewModel.loadCategories()
             await viewModel.loadItems()
@@ -221,10 +248,9 @@ struct WishlistView: View {
             }
         }
         .onAppear {
-            // Reload when returning from another tab to pick up share changes
-            if !viewModel.items.isEmpty {
-                Task { await viewModel.loadItems() }
-            }
+            // .task already handles the initial load; only
+            // refresh when returning from another tab so we
+            // pick up share / reservation changes made elsewhere.
         }
     }
 
@@ -359,7 +385,7 @@ struct WishlistView: View {
 
                             if item.isActive {
                                 Button {
-                                    Task { await viewModel.markPurchased(item) }
+                                    itemToMarkReceived = item
                                 } label: {
                                     Label(
                                         item.isClaimed

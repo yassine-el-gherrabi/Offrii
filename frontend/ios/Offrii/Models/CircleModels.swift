@@ -39,11 +39,10 @@ struct CircleDetailResponse: Codable {
     }
 }
 
-struct CircleItemResponse: Codable, Identifiable {
+struct CircleItemResponse: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let name: String
     let description: String?
-    let url: String?
     let estimatedPrice: Decimal?
     let priority: Int16
     let categoryId: UUID?
@@ -62,7 +61,7 @@ struct CircleItemResponse: Codable, Identifiable {
     let sharedByAvatarUrl: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, description, url, priority, status, links
+        case id, name, description, priority, status, links
         case estimatedPrice = "estimated_price"
         case categoryId = "category_id"
         case categoryIcon = "category_icon"
@@ -83,7 +82,6 @@ struct CircleItemResponse: Codable, Identifiable {
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         description = try container.decodeIfPresent(String.self, forKey: .description)
-        url = try container.decodeIfPresent(String.self, forKey: .url)
         priority = try container.decode(Int16.self, forKey: .priority)
         categoryId = try container.decodeIfPresent(UUID.self, forKey: .categoryId)
         categoryIcon = try container.decodeIfPresent(String.self, forKey: .categoryIcon)
@@ -108,7 +106,7 @@ struct CircleItemResponse: Codable, Identifiable {
     }
 }
 
-struct ClaimedByInfo: Codable, Equatable {
+struct ClaimedByInfo: Codable, Equatable, Sendable {
     let userId: UUID
     let username: String
     let displayName: String?
@@ -158,7 +156,7 @@ struct FeedResponse: Codable {
     var page: Int { pagination.page }
 }
 
-struct CircleInviteResponse: Codable, Identifiable {
+struct CircleInviteResponse: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let token: String
     let url: String
@@ -192,7 +190,7 @@ struct JoinCircleResponse: Codable {
     }
 }
 
-struct ReservationResponse: Codable, Identifiable {
+struct ReservationResponse: Codable, Identifiable, Equatable, Sendable {
     let itemId: UUID
     let itemName: String
     let itemImageUrl: String?
@@ -251,7 +249,7 @@ struct ShareRuleResponse: Codable {
     }
 }
 
-struct CircleShareRuleSummary: Codable, Identifiable {
+struct CircleShareRuleSummary: Codable, Identifiable, Equatable, Sendable {
     let circleId: UUID
     let shareMode: String
     let categoryCount: Int

@@ -1,5 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,6 +8,7 @@ use uuid::Uuid;
 use crate::dto::items::{ItemResponse, ListItemsQuery, SharedCircleInfo};
 use crate::dto::pagination::{PaginatedResponse, normalize_pagination};
 use crate::errors::AppError;
+use crate::models::item::ItemStatus;
 use crate::traits;
 
 /// Allowed sort columns (whitelist to prevent SQL injection).
@@ -55,11 +54,18 @@ impl PgItemService {
             return None;
         };
         let ver_key = format!("items:{user_id}:ver");
-        redis::cmd("INCR")
+        let result = redis::cmd("INCR")
             .arg(&ver_key)
             .query_async::<i64>(&mut conn)
             .await
-            .ok()
+            .ok();
+        // Ensure key expires after 48h to prevent unbounded growth
+        let _: Result<(), _> = redis::cmd("EXPIRE")
+            .arg(&ver_key)
+            .arg(172_800) // 48 hours
+            .query_async(&mut conn)
+            .await;
+        result
     }
 
     /// Get the current version counter for a user's items cache.
@@ -128,30 +134,18 @@ impl PgItemService {
         }
         let item_ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
 
-        // 1. Explicit circle_items shares (selection mode)
-        let circle_map = self
-            .circle_item_repo
-            .list_circle_names_for_items(&item_ids)
-            .await
-            .unwrap_or_default();
+        // Fetch both enrichments in parallel (2 DB round-trips → 1)
+        let circle_map_fut = self.circle_item_repo.list_circle_names_for_items(&item_ids);
 
-        for item in items.iter_mut() {
-            if let Some(circles) = circle_map.get(&item.id) {
-                item.shared_circles = circles
-                    .iter()
-                    .map(|(id, name, is_direct, image_url)| SharedCircleInfo {
-                        id: *id,
-                        name: name.clone(),
-                        is_direct: *is_direct,
-                        image_url: image_url.clone(),
-                    })
-                    .collect();
-            }
-        }
-
-        // 2. Rule-based shares (all/categories modes) — add circles not already present
         #[allow(clippy::type_complexity)]
-        let rule_circles: Vec<(Uuid, String, bool, Option<String>, String, Vec<Uuid>)> =
+        let rule_circles_fut: std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Vec<(Uuid, String, bool, Option<String>, String, Vec<Uuid>)>,
+                    > + Send
+                    + '_,
+            >,
+        > = Box::pin(async {
             sqlx::query_as(
                 "SELECT c.id, \
                    CASE WHEN c.name IS NOT NULL THEN c.name \
@@ -168,7 +162,28 @@ impl PgItemService {
             .bind(user_id)
             .fetch_all(&self.pool)
             .await
-            .unwrap_or_default();
+            .unwrap_or_default()
+        });
+
+        let (circle_map, rule_circles) = tokio::join!(circle_map_fut, rule_circles_fut);
+        let circle_map = circle_map.unwrap_or_default();
+
+        // 1. Explicit circle_items shares (selection mode)
+        for item in items.iter_mut() {
+            if let Some(circles) = circle_map.get(&item.id) {
+                item.shared_circles = circles
+                    .iter()
+                    .map(|(id, name, is_direct, image_url)| SharedCircleInfo {
+                        id: *id,
+                        name: name.clone(),
+                        is_direct: *is_direct,
+                        image_url: image_url.clone(),
+                    })
+                    .collect();
+            }
+        }
+
+        // 2. Rule-based shares (all/categories modes) — add circles not already present
 
         for item in items.iter_mut() {
             if item.is_private {
@@ -203,16 +218,22 @@ impl PgItemService {
     }
 }
 
-/// Hash the query parameters to create a unique cache key suffix.
-fn hash_query(query: &ListItemsQuery, sort: &str, order: &str, page: i64, limit: i64) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    query.status.hash(&mut hasher);
-    query.category_id.hash(&mut hasher);
-    sort.hash(&mut hasher);
-    order.hash(&mut hasher);
-    page.hash(&mut hasher);
-    limit.hash(&mut hasher);
-    hasher.finish()
+/// Build a deterministic, human-readable cache key suffix from query parameters.
+/// Unlike `DefaultHasher` (which may vary across processes / Rust versions),
+/// this produces a stable string suitable for Redis keys.
+fn cache_key_suffix(
+    query: &ListItemsQuery,
+    sort: &str,
+    order: &str,
+    page: i64,
+    limit: i64,
+) -> String {
+    let status = query.status.as_deref().unwrap_or("_");
+    let cat = query
+        .category_id
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "_".to_string());
+    format!("{status}:{cat}:{sort}:{order}:{page}:{limit}")
 }
 
 #[async_trait]
@@ -223,7 +244,6 @@ impl traits::ItemService for PgItemService {
         user_id: Uuid,
         name: &str,
         description: Option<&str>,
-        url: Option<&str>,
         estimated_price: Option<Decimal>,
         priority: Option<i16>,
         category_id: Option<Uuid>,
@@ -254,7 +274,6 @@ impl traits::ItemService for PgItemService {
                 user_id,
                 name,
                 description,
-                url,
                 estimated_price,
                 priority,
                 category_id,
@@ -300,6 +319,8 @@ impl traits::ItemService for PgItemService {
                 }
             });
         }
+
+        metrics::counter!("offrii_items_created_total").increment(1);
 
         Ok(ItemResponse::from(item))
     }
@@ -356,13 +377,15 @@ impl traits::ItemService for PgItemService {
                 "status filter must be 'active' or 'purchased'".into(),
             ));
         }
+        // Note: query.status remains a String for query parameter parsing;
+        // it is passed as &str to the repo layer where SQL comparisons happen.
 
         // Try Redis cache (fail-open). Treat missing version key as 0 so the
         // cache can be hit even before the first mutation.
         let ver = self.get_version(user_id).await.unwrap_or(0);
-        let query_hash = hash_query(query, sort, order, page, limit);
+        let suffix = cache_key_suffix(query, sort, order, page, limit);
 
-        let cache_key = format!("items:{user_id}:v{ver}:{query_hash}");
+        let cache_key = format!("items:{user_id}:v{ver}:{suffix}");
         if let Some(cached) = self.get_cached_list(&cache_key).await
             && let Ok(resp) = serde_json::from_str::<PaginatedResponse<ItemResponse>>(&cached)
         {
@@ -417,11 +440,10 @@ impl traits::ItemService for PgItemService {
         user_id: Uuid,
         name: Option<&str>,
         description: Option<&str>,
-        url: Option<&str>,
         estimated_price: Option<Decimal>,
         priority: Option<i16>,
         category_id: Option<Option<Uuid>>,
-        status: Option<&str>,
+        status: Option<ItemStatus>,
         image_url: Option<Option<&str>>,
         links: Option<&[String]>,
         is_private: Option<bool>,
@@ -441,8 +463,7 @@ impl traits::ItemService for PgItemService {
         }
 
         if let Some(s) = status
-            && s != "active"
-            && s != "purchased"
+            && !matches!(s, ItemStatus::Active | ItemStatus::Purchased)
         {
             return Err(AppError::BadRequest(
                 "status must be 'active' or 'purchased'".into(),
@@ -456,7 +477,6 @@ impl traits::ItemService for PgItemService {
         // Check at least one field is being updated
         let has_update = name.is_some()
             || description.is_some()
-            || url.is_some()
             || estimated_price.is_some()
             || priority.is_some()
             || category_id.is_some()
@@ -476,7 +496,6 @@ impl traits::ItemService for PgItemService {
                 user_id,
                 name,
                 description,
-                url,
                 estimated_price,
                 priority,
                 category_id,
@@ -520,37 +539,47 @@ impl traits::ItemService for PgItemService {
         // Invalidate list cache
         self.bump_version(user_id).await;
 
-        // Async OG fetch for the first link (if links changed)
-        if let Some(links) = links
-            && let Some(first_link) = links.first()
-        {
+        // OG metadata handling when links change
+        if let Some(links) = links {
             let item_repo = self.item_repo.clone();
-            let link = first_link.clone();
             let item_id = item.id;
-            tracing::info!(item_id = %item_id, link = %link, "OG fetch starting (update)");
-            tokio::spawn(async move {
-                match crate::services::og_service::fetch_og_metadata(&link).await {
-                    Ok(og) => {
-                        tracing::info!(
-                            item_id = %item_id,
-                            og_image = ?og.image_url,
-                            og_title = ?og.title,
-                            "OG fetch succeeded (update)"
-                        );
-                        let _ = item_repo
-                            .update_og_metadata(
-                                item_id,
-                                og.image_url.as_deref(),
-                                og.title.as_deref(),
-                                og.site_name.as_deref(),
-                            )
-                            .await;
+
+            if let Some(first_link) = links.first() {
+                // Links changed — clear old OG first, then fetch new
+                let _ = item_repo
+                    .update_og_metadata(item_id, None, None, None)
+                    .await;
+                let link = first_link.clone();
+                tracing::info!(item_id = %item_id, link = %link, "OG fetch starting (update)");
+                tokio::spawn(async move {
+                    match crate::services::og_service::fetch_og_metadata(&link).await {
+                        Ok(og) => {
+                            tracing::info!(
+                                item_id = %item_id,
+                                og_image = ?og.image_url,
+                                og_title = ?og.title,
+                                "OG fetch succeeded (update)"
+                            );
+                            let _ = item_repo
+                                .update_og_metadata(
+                                    item_id,
+                                    og.image_url.as_deref(),
+                                    og.title.as_deref(),
+                                    og.site_name.as_deref(),
+                                )
+                                .await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(item_id = %item_id, error = %e, "OG fetch failed (update)");
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(item_id = %item_id, error = %e, "OG fetch failed (update)");
-                    }
-                }
-            });
+                });
+            } else {
+                // Links cleared — remove OG metadata
+                let _ = item_repo
+                    .update_og_metadata(item_id, None, None, None)
+                    .await;
+            }
         }
 
         Ok(ItemResponse::from(item))
@@ -695,5 +724,114 @@ impl traits::ItemService for PgItemService {
         }
 
         Ok(count)
+    }
+
+    async fn invalidate_list_cache(&self, user_id: Uuid) {
+        self.bump_version(user_id).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::items::ListItemsQuery;
+
+    /// cache_key_suffix must be deterministic: identical inputs always produce
+    /// the same key, even across invocations.
+    #[test]
+    fn cache_key_suffix_is_deterministic() {
+        let q = ListItemsQuery {
+            status: Some("active".to_string()),
+            category_id: Some(Uuid::nil()),
+            category_ids: None,
+            sort: None,
+            order: None,
+            page: None,
+            limit: None,
+        };
+        let a = cache_key_suffix(&q, "created_at", "desc", 1, 20);
+        let b = cache_key_suffix(&q, "created_at", "desc", 1, 20);
+        assert_eq!(a, b, "same inputs must produce identical keys");
+    }
+
+    /// Different status values must yield different cache keys.
+    #[test]
+    fn cache_key_suffix_varies_by_status() {
+        let q1 = ListItemsQuery {
+            status: Some("active".to_string()),
+            category_id: None,
+            category_ids: None,
+            sort: None,
+            order: None,
+            page: None,
+            limit: None,
+        };
+        let q2 = ListItemsQuery {
+            status: Some("purchased".to_string()),
+            category_id: None,
+            category_ids: None,
+            sort: None,
+            order: None,
+            page: None,
+            limit: None,
+        };
+        assert_ne!(
+            cache_key_suffix(&q1, "created_at", "desc", 1, 20),
+            cache_key_suffix(&q2, "created_at", "desc", 1, 20),
+        );
+    }
+
+    /// Different pages must yield different cache keys.
+    #[test]
+    fn cache_key_suffix_varies_by_page() {
+        let q = ListItemsQuery {
+            status: None,
+            category_id: None,
+            category_ids: None,
+            sort: None,
+            order: None,
+            page: None,
+            limit: None,
+        };
+        let k1 = cache_key_suffix(&q, "created_at", "desc", 1, 20);
+        let k2 = cache_key_suffix(&q, "created_at", "desc", 2, 20);
+        assert_ne!(k1, k2, "different pages must produce different keys");
+    }
+
+    /// Verify None status and category produce a readable placeholder, not an
+    /// empty string that could collide.
+    #[test]
+    fn cache_key_suffix_none_values_produce_placeholder() {
+        let q = ListItemsQuery {
+            status: None,
+            category_id: None,
+            category_ids: None,
+            sort: None,
+            order: None,
+            page: None,
+            limit: None,
+        };
+        let key = cache_key_suffix(&q, "name", "asc", 1, 10);
+        assert!(
+            key.contains("_:_:"),
+            "None values should produce underscore placeholders, got: {key}"
+        );
+    }
+
+    /// Different sort/order combos produce distinct keys.
+    #[test]
+    fn cache_key_suffix_varies_by_sort_and_order() {
+        let q = ListItemsQuery {
+            status: None,
+            category_id: None,
+            category_ids: None,
+            sort: None,
+            order: None,
+            page: None,
+            limit: None,
+        };
+        let k1 = cache_key_suffix(&q, "created_at", "asc", 1, 20);
+        let k2 = cache_key_suffix(&q, "priority", "desc", 1, 20);
+        assert_ne!(k1, k2);
     }
 }

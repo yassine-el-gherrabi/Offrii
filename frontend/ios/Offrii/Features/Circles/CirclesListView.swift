@@ -35,8 +35,6 @@ struct CirclesListView: View {
     @State private var showAddFriend = false
     @State private var showQuickCreate = false
     @State private var showInviteContacts = false
-    @State private var showNotificationCenter = false
-    @State private var unreadCount = 0
     @State private var searchQuery = ""
     @State private var circleToDelete: OffriiCircle?
     @State private var circleToLeave: OffriiCircle?
@@ -44,6 +42,8 @@ struct CirclesListView: View {
     @State private var directCircleToRemove: OffriiCircle?
     @State private var showAcceptToast = false
     @State private var acceptedName = ""
+    @State private var circleToTransfer: OffriiCircle?
+    @State private var transferMembers: [CircleMember] = []
 
     private var displayedCircles: [OffriiCircle] {
         let searched = viewModel.filteredCircles
@@ -161,26 +161,6 @@ struct CirclesListView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    showNotificationCenter = true
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "bell")
-                            .font(.system(size: 18))
-                            .foregroundColor(OffriiTheme.primary)
-
-                        if unreadCount > 0 {
-                            Text("\(unreadCount)")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(3)
-                                .background(OffriiTheme.primary)
-                                .clipShape(Circle())
-                                .offset(x: 6, y: -6)
-                        }
-                    }
-                }
-
                 NavigationLink(destination: ProfileView()) {
                     ProfileAvatarButton(
                         initials: ProfileAvatarButton.initials(
@@ -194,6 +174,27 @@ struct CirclesListView: View {
         .navigationDestination(for: UUID.self) { circleId in
             CircleDetailView(circleId: circleId)
                 .environment(authManager)
+        }
+        .sheet(isPresented: Binding(
+            get: { circleToTransfer != nil },
+            set: { if !$0 { circleToTransfer = nil } }
+        )) {
+            if let circle = circleToTransfer {
+                TransferOwnershipPicker(
+                    members: transferMembers,
+                    onSelect: { member in
+                        Task {
+                            try? await CircleService.shared.transferOwnership(
+                                circleId: circle.id, userId: member.userId
+                            )
+                            OffriiHaptics.success()
+                            await viewModel.loadCircles()
+                        }
+                        circleToTransfer = nil
+                    }
+                )
+                .presentationDetents([.medium])
+            }
         }
         .sheet(isPresented: $showCreateCircle) {
             CreateCircleSheet { _ in
@@ -211,12 +212,6 @@ struct CirclesListView: View {
         .sheet(isPresented: $showInviteContacts) {
             InviteContactsSheet()
                 .presentationDetents([.large])
-        }
-        .sheet(isPresented: $showNotificationCenter, onDismiss: {
-            Task { await loadUnreadCount() }
-        }) {
-            NotificationCenterView()
-                .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showQuickCreate) {
             CirclesQuickActionSheet(
@@ -237,7 +232,6 @@ struct CirclesListView: View {
         }
         .task {
             await viewModel.loadAll()
-            await loadUnreadCount()
             tipManager.showIfNeeded(.circlesCreate)
         }
         .onAppear {
@@ -248,7 +242,6 @@ struct CirclesListView: View {
             }
             Task {
                 await viewModel.loadCircles()
-                await loadUnreadCount()
             }
         }
         .refreshable {
@@ -259,14 +252,27 @@ struct CirclesListView: View {
             selectedFilter = .friends
             router.showFriends = false
         }
-        .alert(
+        .confirmationDialog(
             NSLocalizedString("circles.deleteCircle.title", comment: ""),
             isPresented: Binding(
                 get: { circleToDelete != nil },
                 set: { if !$0 { circleToDelete = nil } }
-            )
+            ),
+            titleVisibility: .visible
         ) {
-            Button(NSLocalizedString("common.delete", comment: ""), role: .destructive) {
+            if let circle = circleToDelete, circle.memberCount > 1 {
+                Button(NSLocalizedString("circles.deleteCircle.transferFirst", comment: "")) {
+                    let id = circle.id
+                    circleToDelete = nil
+                    Task {
+                        if let detail = try? await CircleService.shared.getCircle(id: id) {
+                            transferMembers = detail.members.filter { $0.userId != authManager.currentUser?.id }
+                            circleToTransfer = circle
+                        }
+                    }
+                }
+            }
+            Button(NSLocalizedString("circles.deleteCircle.confirm", comment: ""), role: .destructive) {
                 if let circle = circleToDelete {
                     Task { await viewModel.deleteCircle(circle) }
                 }
@@ -405,7 +411,4 @@ struct CirclesListView: View {
         )
     }
 
-    private func loadUnreadCount() async {
-        unreadCount = (try? await NotificationCenterService.shared.unreadCount()) ?? 0
-    }
 }

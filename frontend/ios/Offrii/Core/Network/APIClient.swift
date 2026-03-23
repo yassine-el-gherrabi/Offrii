@@ -1,6 +1,11 @@
 import Foundation
 import os
 
+extension Notification.Name {
+    static let authSessionExpired = Notification.Name("authSessionExpired")
+    static let notificationsRead = Notification.Name("notificationsRead")
+}
+
 // MARK: - API Client
 
 /// Central HTTP client for communicating with the Offrii REST API.
@@ -68,6 +73,16 @@ final class APIClient: Sendable {
     func requestVoid(_ endpoint: APIEndpoint) async throws {
         let urlRequest = try buildRequest(for: endpoint)
         let _: EmptyResponse = try await execute(urlRequest, endpoint: endpoint, isRetry: false)
+    }
+
+    func requestRaw(_ endpoint: APIEndpoint) async throws -> Data {
+        let urlRequest = try buildRequest(for: endpoint)
+        let (data, response) = try await session.data(for: urlRequest)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode) else {
+            throw APIError.serverError
+        }
+        return data
     }
 
     // MARK: - Multipart Upload
@@ -140,12 +155,8 @@ final class APIClient: Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = endpoint.method.rawValue
+        request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        // Skip ngrok browser warning in dev builds.
-        #if DEBUG
-        request.setValue("true", forHTTPHeaderField: "ngrok-skip-browser-warning")
-        #endif
 
         // Inject bearer token for authenticated endpoints.
         if endpoint.requiresAuth, let token = KeychainService.shared.accessToken {
@@ -203,8 +214,9 @@ final class APIClient: Sendable {
                 }
                 return try await execute(retryRequest, endpoint: endpoint, isRetry: true)
             } catch {
-                // Refresh failed -- clear auth state and propagate.
+                // Refresh failed -- clear auth state and notify app.
                 KeychainService.shared.clearAll()
+                NotificationCenter.default.post(name: .authSessionExpired, object: nil)
                 throw APIError.unauthorized("Session expired")
             }
         }
