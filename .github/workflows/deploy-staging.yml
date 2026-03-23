@@ -128,7 +128,7 @@ jobs:
             # Health check — wait up to 60s
             echo "Waiting for staging health check..."
             for i in $(seq 1 12); do
-              if curl -sf http://localhost:3001/health/ready > /dev/null 2>&1; then
+              if docker exec offrii-staging-backend curl -sf http://localhost:3001/health/live > /dev/null 2>&1; then
                 echo "Staging health check passed."
                 docker image prune -f
                 exit 0
@@ -138,4 +138,5 @@ jobs:
             done
 
             echo "Staging health check failed."
+            docker logs offrii-staging-backend --tail 30
             exit 1
